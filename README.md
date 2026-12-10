@@ -15,7 +15,7 @@ Fork of [niclashoyer/rtltcp](https://github.com/niclashoyer/rtltcp) with stabili
 - **tokio::sync::broadcast** fan-out delivers identical IQ data to every connected client from a single USB read loop.
 
 ### Security Hardening
-- Server enforces 30s read/write timeouts and 50ms command rate limiting to prevent connection exhaustion and flooding attacks.
+- Server enforces 30s read/write timeouts and space device commands at least 10ms apart (commands are delayed, never dropped) to prevent connection exhaustion and flooding attacks.
 - Protocol commands are bounds-checked before reaching hardware.
 - Default bind address is `127.0.0.1`, not all interfaces.
 - systemd service files ship with namespace isolation, capability dropping, and syscall filtering.
@@ -477,7 +477,7 @@ Command-line invocations from v0.3.x work without changes.
 
 1. Default bind address changed from `[::]` to `127.0.0.1`. Add `--address 0.0.0.0` or `--address [::]` for network access.
 2. Protocol commands are validated. Out-of-range values are rejected silently.
-3. Rate limiting allows 1 command per 50ms minimum. Rapid sequences may be silently dropped.
+3. Rate limiting allows 1 command per 50ms minimum. Rapid sequences may be silently dropped. (Since the next release after v0.10.1, commands are delayed instead of dropped.)
 4. Read/write timeouts default to 30 seconds. Increase with `--read-timeout` and `--write-timeout` if needed.
 
 ### From v0.1.x to v0.2.x

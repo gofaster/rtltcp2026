@@ -12,7 +12,7 @@ use std::time::Duration;
 use clap::Parser;
 #[cfg(feature = "systemd")]
 use listenfd::ListenFd;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 type EncryptionNonces = Arc<Mutex<Option<([u8; 12], [u8; 12])>>>;
 use tokio::sync::broadcast;
@@ -209,7 +209,7 @@ fn run_serve_single(args: Args) -> StdResult<(), RtlTcpError> {
     let sender_ctrlc = sender.clone();
     let should_exit = Arc::new(AtomicBool::new(false));
     let should_exit_ctrlc = should_exit.clone();
-    let agc_state = Arc::new(AgcState::new());
+    let gain_state = Arc::new(Mutex::new(GainState::default()));
 
     ctrlc::set_handler(move || {
         info!("received signal, shutting down");
@@ -238,7 +238,7 @@ fn run_serve_single(args: Args) -> StdResult<(), RtlTcpError> {
         let ctl = ctl.clone();
         let should_exit = should_exit.clone();
         let unknown_command_count = unknown_command_count.clone();
-        let agc_state = agc_state.clone();
+        let gain_state = gain_state.clone();
         let mut stream = stream.try_clone()?;
         move || {
             let mut buf = [0u8; COMMAND_HEADER_SIZE];
@@ -272,126 +272,23 @@ fn run_serve_single(args: Args) -> StdResult<(), RtlTcpError> {
                     break;
                 }
 
-                // Rate limiting check
-                if !rate_limiter.check() {
-                    debug!("command rate limited, skipping");
-                    continue;
-                }
-
                 let cmd = buf[0];
                 let payload: [u8; 4] = [buf[1], buf[2], buf[3], buf[4]];
 
-                match cmd {
-                    CMD_SET_FREQUENCY => {
-                        let freq = u32::from_be_bytes(payload);
-                        if let Err(e) = validate_frequency(freq) {
-                            warn!("invalid frequency: {e}");
-                            continue;
-                        }
-                        info!("setting center freq to {freq}");
-                        with_control(&ctl, |guard| {
-                            if let Err(e) = guard.set_center_freq(freq) {
-                                warn!("failed to set center freq: {e:?}");
-                            }
-                        });
+                if cmd == CMD_CHAIN_DETECT {
+                    info!("chain detection probe from downstream proxy");
+                    if let Err(e) = stream.write_all(&[CMD_CHAIN_DETECT, 0x00, 0x00, 0x00, 0x00]) {
+                        warn!("failed to send chain detect ack: {e}");
                     }
-                    CMD_SET_SAMPLE_RATE => {
-                        let sample_rate = u32::from_be_bytes(payload);
-                        if let Err(e) = validate_sample_rate(sample_rate) {
-                            warn!("invalid sample rate: {e}");
-                            continue;
-                        }
-                        info!("setting sample rate to {sample_rate}");
-                        with_control(&ctl, |guard| {
-                            if let Err(e) = guard.set_sample_rate(sample_rate) {
-                                warn!("failed to set sample rate: {e:?}");
-                            }
-                        });
-                    }
-                    CMD_SET_GAIN_MODE => {
-                        let gain_mode = i32::from_be_bytes(payload);
-                        if gain_mode > 0 {
-                            if agc_state.disable() {
-                                info!("gain mode set to manual (AGC off)");
-                            }
-                            with_control(&ctl, |guard| {
-                                if let Err(e) = guard.disable_agc() {
-                                    warn!("failed to disable AGC: {e:?}");
-                                }
-                            });
-                        } else {
-                            if agc_state.enable() {
-                                info!("gain mode set to automatic (AGC on)");
-                            }
-                            with_control(&ctl, |guard| {
-                                if let Err(e) = guard.enable_agc() {
-                                    warn!("failed to enable AGC: {e:?}");
-                                }
-                            });
-                        }
-                    }
-                    CMD_SET_TUNER_GAIN => {
-                        let gain = i32::from_be_bytes(payload);
-                        if let Err(e) = validate_tuner_gain(gain) {
-                            warn!("invalid tuner gain: {e}");
-                            continue;
-                        }
-                        info!("setting manual gain to {gain}");
-                        with_control(&ctl, |guard| {
-                            if let Err(e) = guard.set_tuner_gain(gain) {
-                                warn!("failed to set tuner gain: {e:?}");
-                            }
-                        });
-                    }
-                    CMD_SET_PPM => {
-                        let ppm = i32::from_be_bytes(payload);
-                        if let Err(e) = validate_ppm(ppm) {
-                            warn!("invalid ppm: {e}");
-                            continue;
-                        }
-                        info!("setting ppm to {ppm}");
-                        with_control(&ctl, |guard| {
-                            if let Err(e) = guard.set_ppm(ppm) {
-                                warn!("failed to set ppm: {e:?}");
-                            }
-                        });
-                    }
-                    CMD_SET_AGC => {
-                        let agc = u32::from_be_bytes(payload) == 1u32;
-                        if agc {
-                            if agc_state.enable() {
-                                info!("setting automatic gain control to on");
-                            }
-                            with_control(&ctl, |guard| {
-                                if let Err(e) = guard.enable_agc() {
-                                    warn!("failed to enable AGC: {e:?}");
-                                }
-                            });
-                        } else {
-                            if agc_state.disable() {
-                                info!("setting automatic gain control to off");
-                            }
-                            with_control(&ctl, |guard| {
-                                if let Err(e) = guard.disable_agc() {
-                                    warn!("failed to disable AGC: {e:?}");
-                                }
-                            });
-                        }
-                    }
-                    CMD_CHAIN_DETECT => {
-                        info!("chain detection probe from downstream proxy");
-                        if let Err(e) =
-                            stream.write_all(&[CMD_CHAIN_DETECT, 0x00, 0x00, 0x00, 0x00])
-                        {
-                            warn!("failed to send chain detect ack: {e}");
-                        }
-                    }
-                    _ => {
-                        // Task 2.3: Changed from debug! to warn! and added counter
-                        let mut count = unknown_command_count.lock().unwrap();
-                        *count += 1;
-                        warn!("recv unsupported command {buf:?} (total unknown commands: {count})");
-                    }
+                    continue;
+                }
+
+                // Space device commands out; never drop them.
+                rate_limiter.wait();
+                if handle_command(&ctl, &gain_state, cmd, payload) == CommandResult::Unsupported {
+                    let mut count = unknown_command_count.lock().unwrap();
+                    *count += 1;
+                    warn!("recv unsupported command {buf:?} (total unknown commands: {count})");
                 }
             }
             info!("control thread exiting");
@@ -470,7 +367,7 @@ fn run_serve_multi(args: Args) -> StdResult<(), RtlTcpError> {
     let (ctl, mut reader) = rtlsdr_mt::open(args.device_index)
         .map_err(|e| RtlTcpError::Device(format!("could not open RTL-SDR device: {e:?}")))?;
     let ctl = Arc::new(Mutex::new(ctl));
-    let agc_state = Arc::new(AgcState::new());
+    let gain_state = Arc::new(Mutex::new(GainState::default()));
     let magic_packet = MAGIC_PACKET;
 
     let (tx, _rx) = stream::new_broadcast(stream::DEFAULT_BROADCAST_CAPACITY);
@@ -583,7 +480,7 @@ fn run_serve_multi(args: Args) -> StdResult<(), RtlTcpError> {
         let thread_ctl = spawn_master_control_thread(
             master_stream.try_clone()?,
             ctl.clone(),
-            agc_state.clone(),
+            gain_state.clone(),
             unknown_count,
             should_exit.clone(),
             read_timeout,
@@ -621,7 +518,7 @@ fn run_serve_multi(args: Args) -> StdResult<(), RtlTcpError> {
 fn spawn_master_control_thread(
     stream: TcpStream,
     ctl: Arc<Mutex<rtlsdr_mt::Controller>>,
-    agc_state: Arc<AgcState>,
+    gain_state: Arc<Mutex<GainState>>,
     unknown_command_count: Arc<Mutex<u64>>,
     should_exit: Arc<AtomicBool>,
     read_timeout: Duration,
@@ -666,141 +563,41 @@ fn spawn_master_control_thread(
                 break;
             }
 
-            // Rate limiting check
-            if !rate_limiter.check() {
-                debug!("command rate limited, skipping");
-                continue;
-            }
-
             let cmd = buf[0];
             let payload: [u8; 4] = [buf[1], buf[2], buf[3], buf[4]];
 
-            match cmd {
-                CMD_SET_FREQUENCY => {
-                    let freq = u32::from_be_bytes(payload);
-                    if let Err(e) = validate_frequency(freq) {
-                        warn!("invalid frequency: {e}");
-                        continue;
-                    }
-                    info!("setting center freq to {freq}");
-                    with_control(&ctl, |guard| {
-                        if let Err(e) = guard.set_center_freq(freq) {
-                            warn!("failed to set center freq: {e:?}");
-                        }
-                    });
+            if cmd == CMD_CHAIN_DETECT {
+                info!("chain detection probe from downstream proxy");
+                if let Err(e) = stream.write_all(&[CMD_CHAIN_DETECT, 0x00, 0x00, 0x00, 0x00]) {
+                    warn!("failed to send chain detect ack: {e}");
                 }
-                CMD_SET_SAMPLE_RATE => {
-                    let sample_rate = u32::from_be_bytes(payload);
-                    if let Err(e) = validate_sample_rate(sample_rate) {
-                        warn!("invalid sample rate: {e}");
-                        continue;
-                    }
-                    info!("setting sample rate to {sample_rate}");
-                    with_control(&ctl, |guard| {
-                        if let Err(e) = guard.set_sample_rate(sample_rate) {
-                            warn!("failed to set sample rate: {e:?}");
+                if let Some(key) = encryption_key {
+                    info!("performing encrypted handshake");
+                    match encryption::server_nonce_exchange(&mut stream, key) {
+                        Ok((my_nonce, peer_nonce)) => {
+                            *encryption_nonces.lock().unwrap() = Some((my_nonce, peer_nonce));
+                            read_cipher = Some(chacha20::ChaCha20::new(
+                                chacha20::Key::from_slice(&key),
+                                chacha20::Nonce::from_slice(&peer_nonce),
+                            ));
+                            _write_cipher = Some(chacha20::ChaCha20::new(
+                                chacha20::Key::from_slice(&key),
+                                chacha20::Nonce::from_slice(&my_nonce),
+                            ));
+                            info!("encrypted chain established");
                         }
-                    });
-                }
-                CMD_SET_GAIN_MODE => {
-                    let gain_mode = i32::from_be_bytes(payload);
-                    if gain_mode > 0 {
-                        if agc_state.disable() {
-                            info!("gain mode set to manual (AGC off)");
-                        }
-                        with_control(&ctl, |guard| {
-                            if let Err(e) = guard.disable_agc() {
-                                warn!("failed to disable AGC: {e:?}");
-                            }
-                        });
-                    } else {
-                        if agc_state.enable() {
-                            info!("gain mode set to automatic (AGC on)");
-                        }
-                        with_control(&ctl, |guard| {
-                            if let Err(e) = guard.enable_agc() {
-                                warn!("failed to enable AGC: {e:?}");
-                            }
-                        });
+                        Err(e) => warn!("encrypted handshake failed: {e}"),
                     }
                 }
-                CMD_SET_TUNER_GAIN => {
-                    let gain = i32::from_be_bytes(payload);
-                    if let Err(e) = validate_tuner_gain(gain) {
-                        warn!("invalid tuner gain: {e}");
-                        continue;
-                    }
-                    info!("setting manual gain to {gain}");
-                    with_control(&ctl, |guard| {
-                        if let Err(e) = guard.set_tuner_gain(gain) {
-                            warn!("failed to set tuner gain: {e:?}");
-                        }
-                    });
-                }
-                CMD_SET_PPM => {
-                    let ppm = i32::from_be_bytes(payload);
-                    if let Err(e) = validate_ppm(ppm) {
-                        warn!("invalid ppm: {e}");
-                        continue;
-                    }
-                    info!("setting ppm to {ppm}");
-                    with_control(&ctl, |guard| {
-                        if let Err(e) = guard.set_ppm(ppm) {
-                            warn!("failed to set ppm: {e:?}");
-                        }
-                    });
-                }
-                CMD_SET_AGC => {
-                    let agc = u32::from_be_bytes(payload) == 1u32;
-                    if agc {
-                        if agc_state.enable() {
-                            info!("setting automatic gain control to on");
-                        }
-                        with_control(&ctl, |guard| {
-                            if let Err(e) = guard.enable_agc() {
-                                warn!("failed to enable AGC: {e:?}");
-                            }
-                        });
-                    } else {
-                        if agc_state.disable() {
-                            info!("setting automatic gain control to off");
-                        }
-                        with_control(&ctl, |guard| {
-                            if let Err(e) = guard.disable_agc() {
-                                warn!("failed to disable AGC: {e:?}");
-                            }
-                        });
-                    }
-                }
-                CMD_CHAIN_DETECT => {
-                    info!("chain detection probe from downstream proxy");
-                    if let Err(e) = stream.write_all(&[CMD_CHAIN_DETECT, 0x00, 0x00, 0x00, 0x00]) {
-                        warn!("failed to send chain detect ack: {e}");
-                    }
-                    if let Some(key) = encryption_key {
-                        info!("performing encrypted handshake");
-                        match encryption::server_nonce_exchange(&mut stream, key) {
-                            Ok((my_nonce, peer_nonce)) => {
-                                *encryption_nonces.lock().unwrap() = Some((my_nonce, peer_nonce));
-                                read_cipher = Some(chacha20::ChaCha20::new(
-                                    chacha20::Key::from_slice(&key),
-                                    chacha20::Nonce::from_slice(&peer_nonce),
-                                ));
-                                _write_cipher = Some(chacha20::ChaCha20::new(
-                                    chacha20::Key::from_slice(&key),
-                                    chacha20::Nonce::from_slice(&my_nonce),
-                                ));
-                                info!("encrypted chain established");
-                            }
-                            Err(e) => warn!("encrypted handshake failed: {e}"),
-                        }
-                    }
-                }
-                _ => {
-                    let mut count = unknown_command_count.lock().unwrap();
-                    *count += 1;
-                    warn!("recv unsupported command {buf:?} (total unknown commands: {count})");
-                }
+                continue;
+            }
+
+            // Space device commands out; never drop them.
+            rate_limiter.wait();
+            if handle_command(&ctl, &gain_state, cmd, payload) == CommandResult::Unsupported {
+                let mut count = unknown_command_count.lock().unwrap();
+                *count += 1;
+                warn!("recv unsupported command {buf:?} (total unknown commands: {count})");
             }
         }
         info!("control thread exiting");
@@ -1045,9 +842,7 @@ fn run_proxy_multi(args: Args) -> StdResult<(), RtlTcpError> {
                 if cexit.load(Ordering::SeqCst) {
                     break;
                 }
-                if !rl.check() {
-                    continue;
-                }
+                rl.wait();
                 let mut guard = write_cipher.lock().unwrap_or_else(|e| {
                     warn!("cipher lock poisoned, recovering");
                     e.into_inner()
