@@ -130,7 +130,9 @@ Options:
       --upstream <UPSTREAM>            upstream rtltcp server (host:port) for proxy mode
       --key <KEY>                      hex-encoded 32-byte encryption key
       --key-file <KEY_FILE>            path to 32-byte raw encryption key file
-  -d, --device-index <DEVICE_INDEX>    device index [default: 0]
+  -d, --device <DEVICE>                device index, or serial number (exact, or a
+                                       unique prefix or suffix) [default: 0]
+                                       [aliases: device-index]
   -b, --buffers <BUFFERS>              number of decoding buffers [default: 15]
   -s, --tcp-buffers <TCP_BUFFERS>      tcp sending buffer size (bytes)
                                        [default: 512000, range: 1-10485760]
@@ -263,7 +265,7 @@ rtltcp2026 \
   --master-port 1234 \
   --slave-port 1235 \
   --max-slaves 10 \
-  --device-index 0 \
+  --device 0 \
   --buffers 20 \
   --tcp-buffers 1024000 \
   --read-timeout 60 \
@@ -273,9 +275,18 @@ rtltcp2026 \
 #### Multiple device setup (legacy single-client)
 
 ```bash
-rtltcp2026 --device-index 0 --port 1234 &
-rtltcp2026 --device-index 1 --port 1235 &
+rtltcp2026 --device 0 --port 1234 &
+rtltcp2026 --device 1 --port 1235 &
 ```
+
+Indexes can change when dongles are re-plugged or the host reboots. To pin each server to a specific dongle, select it by serial number instead:
+
+```bash
+rtltcp2026 --device ADSB-1090 --port 1234 &
+rtltcp2026 --device AIS-162 --port 1235 &
+```
+
+`--device` is matched the way upstream `rtl_tcp -d` matches it: first as an index (if it is a number and in range), then as an exact serial, then as a serial prefix, then as a serial suffix. A prefix or suffix matching several dongles is rejected rather than picking one. Because a number is tried as an index first, a numeric serial such as `00000001` selects index 1 whenever that index exists. Many dongles ship with that serial, so give each one a unique, non-numeric serial with `rtl_eeprom -d <index> -s <serial>`. The devices found, and the one selected, are logged at startup. `--device-index` still works as an alias.
 
 ### Connect with an SDR Client
 

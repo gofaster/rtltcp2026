@@ -74,9 +74,14 @@ struct Args {
     #[clap(long, conflicts_with = "key")]
     key_file: Option<String>,
 
-    /// device index
-    #[clap(short, long, default_value_t = 0)]
-    device_index: u32,
+    /// device index, or serial number (exact, or a unique prefix or suffix)
+    #[clap(
+        short = 'd',
+        long = "device",
+        visible_alias = "device-index",
+        default_value = "0"
+    )]
+    device: String,
 
     /// number of decoding buffers
     #[clap(short, long, default_value_t = 15)]
@@ -203,7 +208,7 @@ fn run_serve_single(args: Args) -> StdResult<(), RtlTcpError> {
     let stream_for_shutdown = Arc::new(Mutex::new(Some(stream.try_clone()?)));
     let stream_for_shutdown_ctrlc = stream_for_shutdown.clone();
 
-    let (ctl, mut reader, dongle_info) = open_device(args.device_index)?;
+    let (ctl, mut reader, dongle_info) = open_device(&args.device)?;
 
     let (sender, receiver) = sync_channel(1);
     let sender_ctrlc = sender.clone();
@@ -346,8 +351,21 @@ fn run_serve_single(args: Args) -> StdResult<(), RtlTcpError> {
     Ok(())
 }
 
-/// Open the RTL-SDR and build the rtl_tcp connect header from its tuner.
-fn open_device(index: u32) -> StdResult<(SharedController, device::Reader, [u8; 12]), RtlTcpError> {
+/// Open the RTL-SDR named by `--device` and build the rtl_tcp connect header
+/// from its tuner.
+fn open_device(spec: &str) -> StdResult<(SharedController, device::Reader, [u8; 12]), RtlTcpError> {
+    let devices = device::list_devices();
+    for d in &devices {
+        info!(
+            "found device {}: {} {}, serial \"{}\"",
+            d.index, d.manufacturer, d.product, d.serial
+        );
+    }
+    let index =
+        device::select_device(spec, &devices).map_err(|e| RtlTcpError::Device(e.to_string()))?;
+    if let Some(d) = devices.iter().find(|d| d.index == index) {
+        info!("using device {index} (serial \"{}\")", d.serial);
+    }
     let (ctl, reader) = device::open(index)
         .map_err(|e| RtlTcpError::Device(format!("could not open RTL-SDR device {index}: {e}")))?;
     let tuner = ctl.tuner_type();
@@ -379,7 +397,7 @@ fn run_serve_multi(args: Args) -> StdResult<(), RtlTcpError> {
         );
     }
 
-    let (ctl, mut reader, dongle_info) = open_device(args.device_index)?;
+    let (ctl, mut reader, dongle_info) = open_device(&args.device)?;
     let magic_packet = &dongle_info[..];
 
     let (tx, _rx) = stream::new_broadcast(stream::DEFAULT_BROADCAST_CAPACITY);
@@ -920,5 +938,26 @@ fn parse_encryption_key(args: &Args) -> Result<Option<[u8; 32]>, RtlTcpError> {
         Ok(Some(k))
     } else {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device_arg(argv: &[&str]) -> String {
+        Args::try_parse_from(argv).unwrap().device
+    }
+
+    #[test]
+    fn device_flag_forms() {
+        assert_eq!(device_arg(&["rtltcp2026"]), "0");
+        assert_eq!(device_arg(&["rtltcp2026", "-d", "1"]), "1");
+        assert_eq!(
+            device_arg(&["rtltcp2026", "--device", "ADSB-1090"]),
+            "ADSB-1090"
+        );
+        // Old flag name still accepted
+        assert_eq!(device_arg(&["rtltcp2026", "--device-index", "2"]), "2");
     }
 }

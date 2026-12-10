@@ -16,7 +16,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
 mod ffi {
-    use std::ffi::{c_int, c_uchar, c_void};
+    use std::ffi::{c_char, c_int, c_uchar, c_void};
 
     /// Opaque `rtlsdr_dev_t *`.
     pub type Dev = *mut c_void;
@@ -27,6 +27,13 @@ mod ffi {
     // linking the library target, and build-script link flags only reach it.
     #[link(name = "rtlsdr")]
     extern "C" {
+        pub fn rtlsdr_get_device_count() -> u32;
+        pub fn rtlsdr_get_device_usb_strings(
+            index: u32,
+            manufact: *mut c_char,
+            product: *mut c_char,
+            serial: *mut c_char,
+        ) -> c_int;
         pub fn rtlsdr_open(dev: *mut Dev, index: u32) -> c_int;
         pub fn rtlsdr_close(dev: Dev) -> c_int;
         pub fn rtlsdr_reset_buffer(dev: Dev) -> c_int;
@@ -111,6 +118,126 @@ impl TunerType {
             _ => Self::Unknown,
         }
     }
+}
+
+/// A connected RTL-SDR, as reported by its USB descriptor strings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub index: u32,
+    pub manufacturer: String,
+    pub product: String,
+    pub serial: String,
+}
+
+/// List connected RTL-SDR devices. Devices whose strings can't be read (for
+/// example, one already opened by another process) have empty strings.
+pub fn list_devices() -> Vec<DeviceInfo> {
+    let count = unsafe { ffi::rtlsdr_get_device_count() };
+    (0..count)
+        .map(|index| {
+            // librtlsdr writes at most 256 bytes (NUL included) to each.
+            let mut m = [0 as std::ffi::c_char; 256];
+            let mut p = [0 as std::ffi::c_char; 256];
+            let mut s = [0 as std::ffi::c_char; 256];
+            let ok = unsafe {
+                ffi::rtlsdr_get_device_usb_strings(
+                    index,
+                    m.as_mut_ptr(),
+                    p.as_mut_ptr(),
+                    s.as_mut_ptr(),
+                )
+            } == 0;
+            let text = |buf: &[std::ffi::c_char; 256]| {
+                if !ok {
+                    return String::new();
+                }
+                // SAFETY: zero-initialised, so NUL-terminated even if unwritten.
+                unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            DeviceInfo {
+                index,
+                manufacturer: text(&m),
+                product: text(&p),
+                serial: text(&s),
+            }
+        })
+        .collect()
+}
+
+/// Why [`select_device`] found no device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectError {
+    NoDevices,
+    NotFound(String),
+    /// A serial prefix or suffix matched more than one device.
+    Ambiguous(String, Vec<DeviceInfo>),
+}
+
+impl fmt::Display for SelectError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::NoDevices => write!(f, "no RTL-SDR devices found"),
+            Self::NotFound(spec) => write!(
+                f,
+                "no RTL-SDR device with index or serial matching \"{spec}\""
+            ),
+            Self::Ambiguous(spec, devs) => {
+                write!(f, "\"{spec}\" matches several devices:")?;
+                for d in devs {
+                    write!(f, " [{}] serial \"{}\";", d.index, d.serial)?;
+                }
+                write!(f, " give the full serial or the index")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SelectError {}
+
+/// Pick a device from `--device`, the way upstream rtl_tcp's
+/// `verbose_device_search` does, trying in order:
+/// 1. a decimal index, if it is in range;
+/// 2. an exact serial match (the first, if several devices share it);
+/// 3. a serial prefix; 4. a serial suffix.
+///
+/// Unlike upstream, a prefix or suffix matching several devices is an error
+/// rather than silently picking the first.
+pub fn select_device(spec: &str, devices: &[DeviceInfo]) -> std::result::Result<u32, SelectError> {
+    if devices.is_empty() {
+        return Err(SelectError::NoDevices);
+    }
+    if !spec.is_empty() && spec.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(i) = spec.parse::<u32>() {
+            if let Some(d) = devices.iter().find(|d| d.index == i) {
+                return Ok(d.index);
+            }
+        }
+    }
+    if spec.is_empty() {
+        return Err(SelectError::NotFound(String::new()));
+    }
+    if let Some(d) = devices.iter().find(|d| d.serial == spec) {
+        return Ok(d.index);
+    }
+    let matchers: [fn(&str, &str) -> bool; 2] = [
+        |serial, spec| serial.starts_with(spec),
+        |serial, spec| serial.ends_with(spec),
+    ];
+    for matches in matchers {
+        let found: Vec<_> = devices
+            .iter()
+            .filter(|d| !spec.is_empty() && !d.serial.is_empty() && matches(&d.serial, spec))
+            .cloned()
+            .collect();
+        match found.len() {
+            0 => continue,
+            1 => return Ok(found[0].index),
+            _ => return Err(SelectError::Ambiguous(spec.to_string(), found)),
+        }
+    }
+    Err(SelectError::NotFound(spec.to_string()))
 }
 
 /// Owns the raw handle; closed when the last [`Controller`]/[`Reader`] drops.
@@ -295,6 +422,77 @@ mod tests {
         assert_eq!(TunerType::from_raw(6), TunerType::R828d);
         assert_eq!(TunerType::from_raw(42), TunerType::Unknown);
         assert_eq!(TunerType::R828d as u32, 6);
+    }
+
+    fn dev(index: u32, serial: &str) -> DeviceInfo {
+        DeviceInfo {
+            index,
+            manufacturer: "Realtek".into(),
+            product: "RTL2838UHIDIR".into(),
+            serial: serial.into(),
+        }
+    }
+
+    fn rig() -> Vec<DeviceInfo> {
+        vec![dev(0, "00000001"), dev(1, "ADSB-1090"), dev(2, "AIS-162")]
+    }
+
+    #[test]
+    fn select_by_index() {
+        assert_eq!(select_device("0", &rig()), Ok(0));
+        assert_eq!(select_device("2", &rig()), Ok(2));
+    }
+
+    #[test]
+    fn select_by_exact_serial() {
+        assert_eq!(select_device("ADSB-1090", &rig()), Ok(1));
+    }
+
+    #[test]
+    fn index_takes_priority_over_numeric_serial() {
+        // As upstream: "00000001" parses as index 1 while 1 is in range.
+        assert_eq!(select_device("00000001", &rig()), Ok(1));
+        // Out of range as an index, so it falls through to the serial.
+        let devs = vec![dev(0, "00000001")];
+        assert_eq!(select_device("00000001", &devs), Ok(0));
+        assert_eq!(select_device("7", &[dev(0, "x"), dev(1, "SDR7")]), Ok(1));
+    }
+
+    #[test]
+    fn select_by_prefix_and_suffix() {
+        assert_eq!(select_device("ADSB", &rig()), Ok(1));
+        assert_eq!(select_device("162", &rig()), Ok(2));
+    }
+
+    #[test]
+    fn ambiguous_prefix_is_an_error() {
+        let devs = vec![dev(0, "SDR-A"), dev(1, "SDR-B")];
+        match select_device("SDR", &devs) {
+            Err(SelectError::Ambiguous(_, m)) => assert_eq!(m.len(), 2),
+            other => panic!("expected ambiguous, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn duplicate_exact_serial_picks_first() {
+        let devs = vec![dev(0, "x"), dev(1, "00000001"), dev(2, "00000001")];
+        assert_eq!(select_device("00000001", &devs), Ok(1));
+    }
+
+    #[test]
+    fn not_found_and_no_devices() {
+        assert_eq!(
+            select_device("nope", &rig()),
+            Err(SelectError::NotFound("nope".into()))
+        );
+        assert_eq!(
+            select_device("9", &rig()),
+            Err(SelectError::NotFound("9".into()))
+        );
+        assert_eq!(select_device("0", &[]), Err(SelectError::NoDevices));
+        assert!(select_device("", &rig()).is_err());
+        // A device whose strings couldn't be read has an empty serial.
+        assert!(select_device("", &[dev(0, "")]).is_err());
     }
 
     #[test]

@@ -5,6 +5,7 @@
 - **All rtl_tcp commands (0x01-0x0e) implemented**, each mapped to the same librtlsdr call as upstream `rtl_tcp`. New: 0x06 IF gain, 0x07 test mode, 0x09 direct sampling (HF), 0x0a offset tuning, 0x0b RTL crystal frequency, 0x0c tuner crystal frequency, 0x0d gain by index, 0x0e bias tee. Clients such as SDR++, SDR# and GQRX send 0x0d from their gain sliders; it was previously logged as an unsupported command.
 - **Connect header reports the real tuner**: tuner type and gain-step count now come from the open device instead of being hardcoded to an R820T with 29 gains. Logged at startup.
 - `rtltcp-replay` decodes and logs the new commands.
+- **Select the device by serial number**: `-d/--device` accepts a serial number (exact, unique prefix, or unique suffix) as well as an index, matched in the same order as upstream `rtl_tcp -d`. Found devices and the selected one are logged at startup. The flag was renamed from `--device-index`, which remains as an alias.
 
 ### Fixed
 - **Commands no longer dropped by the rate limiter**: Commands arriving less than the minimum interval apart were silently discarded, so part of a client's connect-time setup burst (frequency, sample rate, gain…) could be lost. They are now delayed instead, and the interval is lowered from 50ms to 10ms. Applies to serve and proxy modes.
