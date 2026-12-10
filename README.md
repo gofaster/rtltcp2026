@@ -476,6 +476,18 @@ When `--key` or `--key-file` is provided in proxy mode, after chain detection th
 
 ## Migration Guide
 
+### From v0.10.x to v0.11.0
+
+1. **librtlsdr 0.6.0 or newer is required**, found via `pkg-config` at build time (`librtlsdr-dev` on Debian/Ubuntu). The `rtlsdr_mt` and `rtlsdr_sys` crates are no longer used.
+2. **All rtl_tcp commands (0x01-0x0e) are supported.** Clients that previously logged "unsupported command" (for example for gain by index, 0x0d) now work.
+3. **0x03 (tuner gain mode) and 0x08 (RTL AGC) are independent**, as in upstream `rtl_tcp`. Previously each changed both.
+4. **The connect header reports the real tuner type and gain-step count** instead of always claiming an R820T with 29 gains.
+5. **`--device-index` is now `--device`** (`-d` unchanged) and also accepts a serial number. `--device-index` still works as an alias.
+6. **Single-client mode keeps running after the client disconnects** and waits for the next client. If you relied on it exiting (for example, restarting it per connection from a script or with systemd `Restart=`), it now stays up instead.
+7. **A wrong `--device` fails at startup** in single-client mode, rather than when the first client connects.
+8. **Commands are no longer dropped by the rate limiter**; they are spaced at least 10ms apart instead.
+9. **Fatal errors go to stderr** as `rtltcp2026: <message>`.
+
 ### From v0.8.x to v0.9.0
 
 1. The binary name changed from `rtltcp` to `rtltcp2026` in v0.8.0. Update your service files and scripts.
@@ -498,7 +510,7 @@ Command-line invocations from v0.3.x work without changes.
 
 1. Default bind address changed from `[::]` to `127.0.0.1`. Add `--address 0.0.0.0` or `--address [::]` for network access.
 2. Protocol commands are validated. Out-of-range values are rejected silently.
-3. Rate limiting allows 1 command per 50ms minimum. Rapid sequences may be silently dropped. (Since the next release after v0.10.1, commands are delayed instead of dropped.)
+3. Rate limiting allows 1 command per 50ms minimum. Rapid sequences may be silently dropped. (Since v0.11.0, commands are delayed instead of dropped.)
 4. Read/write timeouts default to 30 seconds. Increase with `--read-timeout` and `--write-timeout` if needed.
 
 ### From v0.1.x to v0.2.x

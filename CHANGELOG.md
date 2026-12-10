@@ -1,5 +1,5 @@
 # Changelog
-## [Unreleased]
+## [0.11.0] - 2026-12-10
 
 ### Added
 - **All rtl_tcp commands (0x01-0x0e) implemented**, each mapped to the same librtlsdr call as upstream `rtl_tcp`. New: 0x06 IF gain, 0x07 test mode, 0x09 direct sampling (HF), 0x0a offset tuning, 0x0b RTL crystal frequency, 0x0c tuner crystal frequency, 0x0d gain by index, 0x0e bias tee. Clients such as SDR++, SDR# and GQRX send 0x0d from their gain sliders; it was previously logged as an unsupported command.
