@@ -2,14 +2,19 @@
 ## [Unreleased]
 
 ### Added
-- **Command 0x0d (set tuner gain by index)**: Sets the gain to the Nth entry of the tuner's supported-gain list, as upstream rtl_tcp does. Out-of-range indexes are ignored. Clients such as SDR++, SDR# and GQRX send this from their gain sliders; it was previously logged as an unsupported command.
+- **All rtl_tcp commands (0x01-0x0e) implemented**, each mapped to the same librtlsdr call as upstream `rtl_tcp`. New: 0x06 IF gain, 0x07 test mode, 0x09 direct sampling (HF), 0x0a offset tuning, 0x0b RTL crystal frequency, 0x0c tuner crystal frequency, 0x0d gain by index, 0x0e bias tee. Clients such as SDR++, SDR# and GQRX send 0x0d from their gain sliders; it was previously logged as an unsupported command.
+- **Connect header reports the real tuner**: tuner type and gain-step count now come from the open device instead of being hardcoded to an R820T with 29 gains. Logged at startup.
+- `rtltcp-replay` decodes and logs the new commands.
 
 ### Fixed
 - **Commands no longer dropped by the rate limiter**: Commands arriving less than the minimum interval apart were silently discarded, so part of a client's connect-time setup burst (frequency, sample rate, gain…) could be lost. They are now delayed instead, and the interval is lowered from 50ms to 10ms. Applies to serve and proxy modes.
-- **0x03 (tuner gain mode) and 0x08 (RTL AGC) are now independent**: Previously each command changed both the tuner gain mode and the RTL2832 digital AGC, so turning RTL AGC on overrode a manual gain. The requested state of each is now tracked and applied separately. Limitation: tuner auto gain with RTL AGC off cannot yet be expressed through `rtlsdr_mt`; the RTL AGC stays on in that case.
+- **0x03 (tuner gain mode) and 0x08 (RTL AGC) are now independent**: Previously each changed both the tuner gain mode and the RTL2832 digital AGC, so turning RTL AGC on overrode a manual gain. Each now changes only its own setting, as upstream.
+- **Negative tuner gains accepted**: 0x04 range widened from 0..500 to -100..500 tenths of a dB; the E4000's lowest gain is -1.0 dB.
 
 ### Changed
-- Device command handling moved into a single `control::handle_command`, shared by single- and multi-client serve modes, with unit tests against a mock tuner. `AgcState` replaced by `GainState`.
+- **librtlsdr accessed directly** through a new `device` module (`src/device.rs`) instead of the `rtlsdr_mt` and `rtlsdr_sys` crates, which lack most of the calls above. Requires librtlsdr 0.6.0 or newer (for bias tee), found via pkg-config in a new `build.rs`. The tuner type is read as an integer rather than a Rust enum, so an unexpected value from the library is no longer undefined behaviour, and a panic in the sample callback aborts instead of unwinding into C.
+- Device command handling moved into a single `control::handle_command`, shared by single- and multi-client serve modes, with unit tests against a mock tuner covering every command.
+- `control::MAGIC_PACKET` replaced by `control::dongle_info(tuner, gain_count)`.
 
 ## [0.10.1] - 2026-05-24
 

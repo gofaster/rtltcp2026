@@ -82,7 +82,7 @@ chmod +x /usr/local/bin/rtltcp2026
 
 Requirements:
 - Rust 1.75 or later
-- librtlsdr-dev
+- librtlsdr-dev 0.6.0 or later (found via pkg-config)
 - libsystemd-dev
 
 ```bash
@@ -426,16 +426,24 @@ WantedBy=multi-user.target
 
 ## Protocol Commands
 
-The rtl-tcp protocol uses a 5-byte command format: `[command_byte][4-byte big-endian payload]`.
+The rtl-tcp protocol uses a 5-byte command format: `[command_byte][4-byte big-endian payload]`. Commands 0x01-0x0e match upstream `rtl_tcp`, each calling the same librtlsdr function. Whether a setting takes effect depends on the tuner (for example, offset tuning and IF gain only apply to some tuners); failures are logged.
 
 | Command | Code | Description | Payload | Valid Range |
 |---------|------|-------------|---------|-------------|
-| Set Frequency | 0x01 | Set center frequency | u32 (Hz, big-endian) | 0 - 2,200,000,000 |
-| Set Sample Rate | 0x02 | Set sample rate | u32 (Hz, big-endian) | 0 - 3,200,000 |
-| Set Gain Mode | 0x03 | Set gain mode | i32 (big-endian) | 0 = auto, >0 = manual |
-| Set Tuner Gain | 0x04 | Set manual gain | i32 (big-endian, dB*10) | 0 - 500 |
-| Set PPM | 0x05 | Set frequency correction | i32 (big-endian, ppm) | -200 - 200 |
-| Set AGC | 0x08 | Set automatic gain | u32 (big-endian) | 0 = off, 1 = on |
+| Set Frequency | 0x01 | Set center frequency | u32 (Hz) | 0 - 2,200,000,000 |
+| Set Sample Rate | 0x02 | Set sample rate | u32 (Hz) | 0 - 3,200,000 |
+| Set Gain Mode | 0x03 | Tuner gain mode | u32 | 0 = auto, nonzero = manual |
+| Set Tuner Gain | 0x04 | Set manual tuner gain | i32 (tenths of a dB) | -100 - 500 |
+| Set PPM | 0x05 | Set frequency correction | i32 (ppm) | -200 - 200 |
+| Set IF Gain | 0x06 | Set a tuner IF stage gain (E4000) | stage in high 16 bits, i16 gain (tenths of a dB) in low 16 | |
+| Set Test Mode | 0x07 | RTL2832 test mode (counter instead of samples) | u32 | 0 = off, nonzero = on |
+| Set AGC | 0x08 | RTL2832 digital AGC (independent of 0x03) | u32 | 0 = off, nonzero = on |
+| Set Direct Sampling | 0x09 | Direct sampling, for HF | i32 | 0 = off, 1 = I, 2 = Q |
+| Set Offset Tuning | 0x0a | Offset tuning (zero-IF tuners) | u32 | 0 = off, nonzero = on |
+| Set RTL Xtal | 0x0b | RTL2832 crystal frequency | u32 (Hz) | checked by librtlsdr |
+| Set Tuner Xtal | 0x0c | Tuner crystal frequency | u32 (Hz) | checked by librtlsdr |
+| Set Gain by Index | 0x0d | Set gain to the Nth supported value | u32 index | 0 - (gain count - 1); others ignored |
+| Set Bias Tee | 0x0e | Bias tee power on the antenna input | u32 | 0 = off, nonzero = on |
 | Chain Detect | 0xF0 | Probe for proxy chain support | magic "PROX" | (reserved) |
 
 The **Chain Detect** command (0xF0) is a reserved opcode not defined in the original rtl-tcp spec. It is used internally by proxy-mode servers to detect chain support: a downstream proxy sends `[0xF0, 0x50, 0x52, 0x4F, 0x58]` and expects `[0xF0, 0x00, 0x00, 0x00, 0x00]` back within 500ms. If no ACK arrives, the connection proceeds in plain TCP mode.
@@ -444,8 +452,8 @@ The **Chain Detect** command (0xF0) is a reserved opcode not defined in the orig
 
 On connect, the server sends a 12-byte magic packet:
 - Bytes 0-3: `"RTL0"` (magic identifier)
-- Bytes 4-7: Tuner type (big-endian u32, typically 5 for R820T)
-- Bytes 8-11: Maximum gain value (big-endian u32, typically 0x1d)
+- Bytes 4-7: Tuner type of the open device (big-endian u32; librtlsdr numbering: 1 = E4000, 2 = FC0012, 3 = FC0013, 4 = FC2580, 5 = R820T, 6 = R828D, 0 = unknown)
+- Bytes 8-11: Number of gain steps the tuner supports (big-endian u32, e.g. 29 for R820T). Clients use it for gain-by-index (0x0d).
 
 In multi-client serve and proxy modes, the magic packet is cached and sent to every connected client (master and slaves alike).
 

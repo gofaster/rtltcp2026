@@ -455,26 +455,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rtlsdr_mt"
-version = "2.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62eb4b4b0366801a8d5c3ac62d8af539b8033c7dfa8d72384fe5afa9285e0034"
-dependencies = [
- "libc",
- "rtlsdr_sys",
-]
-
-[[package]]
-name = "rtlsdr_sys"
-version = "1.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b10767c93eb67d309e4e7530d5eb1e3ce2427fd48544e6488b03fb4ec255a67"
-dependencies = [
- "libc",
- "pkg-config",
-]
-
-[[package]]
 name = "rtltcp2026"
 version = "0.10.1"
 dependencies = [
@@ -484,8 +464,8 @@ dependencies = [
  "hex",
  "ipnet",
  "listenfd",
+ "pkg-config",
  "rand",
- "rtlsdr_mt",
  "systemd",
  "tokio",
  "tracing",

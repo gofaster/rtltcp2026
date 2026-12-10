@@ -4,8 +4,9 @@ use std::result::Result as StdResult;
 use std::time::{Duration, Instant};
 
 use ipnet::IpNet;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
+use crate::device::{self, TunerType};
 use crate::error::RtlTcpError;
 
 /// RTL-TCP protocol command codes
@@ -15,13 +16,16 @@ pub const CMD_SET_SAMPLE_RATE: u8 = 0x02;
 pub const CMD_SET_GAIN_MODE: u8 = 0x03;
 pub const CMD_SET_TUNER_GAIN: u8 = 0x04;
 pub const CMD_SET_PPM: u8 = 0x05;
+pub const CMD_SET_IF_GAIN: u8 = 0x06;
+pub const CMD_SET_TEST_MODE: u8 = 0x07;
 pub const CMD_SET_AGC: u8 = 0x08;
+pub const CMD_SET_DIRECT_SAMPLING: u8 = 0x09;
+pub const CMD_SET_OFFSET_TUNING: u8 = 0x0a;
+pub const CMD_SET_RTL_XTAL: u8 = 0x0b;
+pub const CMD_SET_TUNER_XTAL: u8 = 0x0c;
 pub const CMD_SET_GAIN_BY_INDEX: u8 = 0x0d;
+pub const CMD_SET_BIAS_TEE: u8 = 0x0e;
 pub const CMD_CHAIN_DETECT: u8 = 0xF0;
-
-/// Magic packet sent to client on connect:
-/// "RTL0" (4 bytes) + tuner type 5 (4 bytes BE) + max gain value 0x1d (4 bytes BE)
-pub const MAGIC_PACKET: &[u8] = b"RTL0\x00\x00\x00\x05\x00\x00\x00\x1d";
 
 /// Valid frequency range for RTL-SDR devices (0 Hz to 2.2 GHz)
 pub const FREQ_MIN: u32 = 0;
@@ -38,8 +42,9 @@ pub const PPM_MIN: i32 = -200;
 pub const PPM_MAX: i32 = 200;
 pub const PPM_RANGE: RangeInclusive<i32> = PPM_MIN..=PPM_MAX;
 
-/// Valid tuner gain range (0 to 500, representing 0 to 50 dB in 0.1 dB steps)
-pub const TUNER_GAIN_MIN: i32 = 0;
+/// Valid tuner gain range in tenths of a dB. Some tuners have negative gains
+/// (the E4000's lowest is -1.0 dB); librtlsdr picks the nearest supported one.
+pub const TUNER_GAIN_MIN: i32 = -100;
 pub const TUNER_GAIN_MAX: i32 = 500;
 pub const TUNER_GAIN_RANGE: RangeInclusive<i32> = TUNER_GAIN_MIN..=TUNER_GAIN_MAX;
 
@@ -147,123 +152,75 @@ pub fn is_ip_in_whitelist(client_ip: &str, whitelist: &[String]) -> bool {
     false
 }
 
-/// The device operations the command handler needs. Implemented for
-/// `rtlsdr_mt::Controller`, and by mocks in tests.
-#[allow(clippy::result_unit_err)]
+/// The device operations the command handler needs: one per librtlsdr call
+/// that rtl_tcp makes. Implemented for [`device::Controller`], and by mocks in
+/// tests.
 pub trait Tuner {
-    fn set_center_freq(&mut self, freq: u32) -> Result<(), ()>;
-    fn set_sample_rate(&mut self, rate: u32) -> Result<(), ()>;
-    fn set_ppm(&mut self, ppm: i32) -> Result<(), ()>;
-    /// Tuner gain mode auto **and** RTL2832 digital AGC on.
-    fn enable_agc(&mut self) -> Result<(), ()>;
-    /// Tuner gain mode manual **and** RTL2832 digital AGC off.
-    fn disable_agc(&mut self) -> Result<(), ()>;
-    /// Switch the tuner to manual gain mode and set the gain (tenths of a dB).
-    /// Leaves the RTL2832 digital AGC unchanged.
-    fn set_tuner_gain(&mut self, gain: i32) -> Result<(), ()>;
-    /// Current tuner gain in tenths of a dB.
-    fn tuner_gain(&self) -> i32;
-    /// Gains the tuner supports, ascending, in tenths of a dB.
+    fn set_center_freq(&mut self, freq: u32) -> device::Result<()>;
+    fn set_sample_rate(&mut self, rate: u32) -> device::Result<()>;
+    fn set_ppm(&mut self, ppm: i32) -> device::Result<()>;
+    fn set_tuner_gain_mode(&mut self, manual: bool) -> device::Result<()>;
+    fn set_tuner_gain(&mut self, gain: i32) -> device::Result<()>;
     fn tuner_gains(&self) -> Vec<i32>;
+    fn set_tuner_if_gain(&mut self, stage: i32, gain: i32) -> device::Result<()>;
+    fn set_testmode(&mut self, on: bool) -> device::Result<()>;
+    fn set_agc_mode(&mut self, on: bool) -> device::Result<()>;
+    fn set_direct_sampling(&mut self, mode: i32) -> device::Result<()>;
+    fn set_offset_tuning(&mut self, on: bool) -> device::Result<()>;
+    fn set_xtal_freq(&mut self, rtl_freq: u32, tuner_freq: u32) -> device::Result<()>;
+    fn set_bias_tee(&mut self, on: bool) -> device::Result<()>;
 }
 
-impl Tuner for rtlsdr_mt::Controller {
-    fn set_center_freq(&mut self, freq: u32) -> Result<(), ()> {
-        rtlsdr_mt::Controller::set_center_freq(self, freq)
+impl Tuner for device::Controller {
+    fn set_center_freq(&mut self, freq: u32) -> device::Result<()> {
+        device::Controller::set_center_freq(self, freq)
     }
-    fn set_sample_rate(&mut self, rate: u32) -> Result<(), ()> {
-        rtlsdr_mt::Controller::set_sample_rate(self, rate)
+    fn set_sample_rate(&mut self, rate: u32) -> device::Result<()> {
+        device::Controller::set_sample_rate(self, rate)
     }
-    fn set_ppm(&mut self, ppm: i32) -> Result<(), ()> {
-        rtlsdr_mt::Controller::set_ppm(self, ppm)
+    fn set_ppm(&mut self, ppm: i32) -> device::Result<()> {
+        device::Controller::set_ppm(self, ppm)
     }
-    fn enable_agc(&mut self) -> Result<(), ()> {
-        rtlsdr_mt::Controller::enable_agc(self)
+    fn set_tuner_gain_mode(&mut self, manual: bool) -> device::Result<()> {
+        device::Controller::set_tuner_gain_mode(self, manual)
     }
-    fn disable_agc(&mut self) -> Result<(), ()> {
-        rtlsdr_mt::Controller::disable_agc(self)
-    }
-    fn set_tuner_gain(&mut self, gain: i32) -> Result<(), ()> {
-        rtlsdr_mt::Controller::set_tuner_gain(self, gain)
-    }
-    fn tuner_gain(&self) -> i32 {
-        rtlsdr_mt::Controller::tuner_gain(self)
+    fn set_tuner_gain(&mut self, gain: i32) -> device::Result<()> {
+        device::Controller::set_tuner_gain(self, gain)
     }
     fn tuner_gains(&self) -> Vec<i32> {
-        // rtlsdr_mt asserts that the tuner reports at least one gain; an
-        // unknown tuner reports none. Don't let that panic poison the mutex.
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut buf: rtlsdr_mt::TunerGains = [0; 32];
-            rtlsdr_mt::Controller::tuner_gains(self, &mut buf).to_vec()
-        }))
-        .unwrap_or_default()
+        device::Controller::tuner_gains(self)
+    }
+    fn set_tuner_if_gain(&mut self, stage: i32, gain: i32) -> device::Result<()> {
+        device::Controller::set_tuner_if_gain(self, stage, gain)
+    }
+    fn set_testmode(&mut self, on: bool) -> device::Result<()> {
+        device::Controller::set_testmode(self, on)
+    }
+    fn set_agc_mode(&mut self, on: bool) -> device::Result<()> {
+        device::Controller::set_agc_mode(self, on)
+    }
+    fn set_direct_sampling(&mut self, mode: i32) -> device::Result<()> {
+        device::Controller::set_direct_sampling(self, mode)
+    }
+    fn set_offset_tuning(&mut self, on: bool) -> device::Result<()> {
+        device::Controller::set_offset_tuning(self, on)
+    }
+    fn set_xtal_freq(&mut self, rtl_freq: u32, tuner_freq: u32) -> device::Result<()> {
+        device::Controller::set_xtal_freq(self, rtl_freq, tuner_freq)
+    }
+    fn set_bias_tee(&mut self, on: bool) -> device::Result<()> {
+        device::Controller::set_bias_tee(self, on)
     }
 }
 
-/// The gain configuration the client has asked for.
-///
-/// In rtl_tcp, command 0x03 sets the tuner gain mode and command 0x08 sets the
-/// RTL2832 digital AGC; the two are independent. `rtlsdr_mt` only offers calls
-/// that change both at once, so this tracks what was requested and
-/// [`GainState::apply`] replays it with the calls available.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GainState {
-    /// Tuner gain mode: true = manual, false = automatic.
-    pub tuner_manual: bool,
-    /// RTL2832 digital AGC.
-    pub rtl_agc: bool,
-    /// Last manual gain the client set, in tenths of a dB.
-    pub manual_gain: Option<i32>,
-}
-
-impl Default for GainState {
-    /// librtlsdr's state after open: tuner gain automatic, RTL AGC off.
-    fn default() -> Self {
-        Self {
-            tuner_manual: false,
-            rtl_agc: false,
-            manual_gain: None,
-        }
-    }
-}
-
-impl GainState {
-    /// Push this state to the device as closely as `rtlsdr_mt` allows.
-    ///
-    /// Tuner auto with RTL AGC off cannot be expressed: the tuner's
-    /// automatic gain takes priority, and the RTL AGC is left on.
-    pub fn apply<T: Tuner>(&self, ctl: &mut T) {
-        if !self.tuner_manual {
-            if !self.rtl_agc {
-                debug!("tuner auto gain with RTL AGC off is not supported by the driver binding; RTL AGC stays on");
-            }
-            if ctl.enable_agc().is_err() {
-                warn!("failed to set automatic gain mode");
-            }
-            return;
-        }
-        // Read before enable_agc(), which may change what the tuner reports.
-        let current = ctl.tuner_gain();
-        let mode = if self.rtl_agc {
-            ctl.enable_agc()
-        } else {
-            ctl.disable_agc()
-        };
-        if mode.is_err() {
-            warn!("failed to set RTL AGC {}", on_off(self.rtl_agc));
-        }
-        // disable_agc() already left the tuner in manual mode. enable_agc()
-        // switched it to auto; set_tuner_gain() switches it back to manual
-        // without touching the RTL AGC.
-        let gain = match (self.rtl_agc, self.manual_gain) {
-            (_, Some(g)) => g,
-            (true, None) => current,
-            (false, None) => return,
-        };
-        if ctl.set_tuner_gain(gain).is_err() {
-            warn!("failed to set tuner gain {gain}");
-        }
-    }
+/// The 12-byte header sent to each client on connect: "RTL0", then the tuner
+/// type and the number of supported gains, both big-endian u32.
+pub fn dongle_info(tuner: TunerType, gain_count: usize) -> [u8; 12] {
+    let mut info = [0u8; 12];
+    info[0..4].copy_from_slice(b"RTL0");
+    info[4..8].copy_from_slice(&(tuner as u32).to_be_bytes());
+    info[8..12].copy_from_slice(&(gain_count as u32).to_be_bytes());
+    info
 }
 
 fn on_off(on: bool) -> &'static str {
@@ -283,30 +240,26 @@ pub enum CommandResult {
     Unsupported,
 }
 
-/// Apply one rtl_tcp device command. Commands that are not device commands
-/// (such as [`CMD_CHAIN_DETECT`]) are the caller's to handle before this.
+/// Apply one rtl_tcp device command, each mapped to the same librtlsdr call
+/// upstream rtl_tcp makes. Commands that are not device commands (such as
+/// [`CMD_CHAIN_DETECT`]) are the caller's to handle before this.
 pub fn handle_command<T: Tuner>(
     ctl: &std::sync::Mutex<T>,
-    gain: &std::sync::Mutex<GainState>,
     cmd: u8,
     payload: [u8; 4],
 ) -> CommandResult {
     let value_u = u32::from_be_bytes(payload);
     let value_i = i32::from_be_bytes(payload);
-    let mut gain = gain.lock().unwrap_or_else(|e| e.into_inner());
+    let on = value_u != 0;
 
-    match cmd {
+    let result = match cmd {
         CMD_SET_FREQUENCY => {
             if let Err(e) = validate_frequency(value_u) {
                 warn!("invalid frequency: {e}");
                 return CommandResult::Handled;
             }
             info!("setting center freq to {value_u}");
-            with_control(ctl, |c| {
-                if c.set_center_freq(value_u).is_err() {
-                    warn!("failed to set center freq");
-                }
-            });
+            run(ctl, |c| c.set_center_freq(value_u))
         }
         CMD_SET_SAMPLE_RATE => {
             if let Err(e) = validate_sample_rate(value_u) {
@@ -314,36 +267,22 @@ pub fn handle_command<T: Tuner>(
                 return CommandResult::Handled;
             }
             info!("setting sample rate to {value_u}");
-            with_control(ctl, |c| {
-                if c.set_sample_rate(value_u).is_err() {
-                    warn!("failed to set sample rate");
-                }
-            });
+            run(ctl, |c| c.set_sample_rate(value_u))
         }
         CMD_SET_GAIN_MODE => {
-            let manual = value_u != 0;
-            if gain.tuner_manual != manual {
-                info!(
-                    "tuner gain mode set to {}",
-                    if manual { "manual" } else { "automatic" }
-                );
-            }
-            gain.tuner_manual = manual;
-            with_control(ctl, |c| gain.apply(c));
+            info!(
+                "setting tuner gain mode to {}",
+                if on { "manual" } else { "automatic" }
+            );
+            run(ctl, |c| c.set_tuner_gain_mode(on))
         }
         CMD_SET_TUNER_GAIN => {
             if let Err(e) = validate_tuner_gain(value_i) {
                 warn!("invalid tuner gain: {e}");
                 return CommandResult::Handled;
             }
-            info!("setting manual gain to {value_i}");
-            gain.tuner_manual = true;
-            gain.manual_gain = Some(value_i);
-            with_control(ctl, |c| {
-                if c.set_tuner_gain(value_i).is_err() {
-                    warn!("failed to set tuner gain");
-                }
-            });
+            info!("setting tuner gain to {value_i}");
+            run(ctl, |c| c.set_tuner_gain(value_i))
         }
         CMD_SET_PPM => {
             if let Err(e) = validate_ppm(value_i) {
@@ -351,42 +290,69 @@ pub fn handle_command<T: Tuner>(
                 return CommandResult::Handled;
             }
             info!("setting ppm to {value_i}");
-            with_control(ctl, |c| {
-                if c.set_ppm(value_i).is_err() {
-                    warn!("failed to set ppm");
-                }
-            });
+            run(ctl, |c| c.set_ppm(value_i))
+        }
+        CMD_SET_IF_GAIN => {
+            // Stage in the high 16 bits, signed gain in the low 16 bits.
+            let stage = (value_u >> 16) as i32;
+            let gain = (value_u & 0xffff) as u16 as i16 as i32;
+            info!("setting IF stage {stage} gain to {gain}");
+            run(ctl, |c| c.set_tuner_if_gain(stage, gain))
+        }
+        CMD_SET_TEST_MODE => {
+            info!("setting test mode {}", on_off(on));
+            run(ctl, |c| c.set_testmode(on))
         }
         CMD_SET_AGC => {
-            let on = value_u != 0;
-            if gain.rtl_agc != on {
-                info!("setting RTL AGC {}", on_off(on));
-            }
-            gain.rtl_agc = on;
-            with_control(ctl, |c| gain.apply(c));
+            info!("setting RTL AGC {}", on_off(on));
+            run(ctl, |c| c.set_agc_mode(on))
         }
-        CMD_SET_GAIN_BY_INDEX => {
-            with_control(ctl, |c| {
-                let gains = c.tuner_gains();
-                // As upstream rtl_tcp: an out-of-range index is ignored.
-                let Some(&g) = gains.get(value_u as usize) else {
-                    warn!(
-                        "gain index {value_u} out of range (tuner has {} gains)",
-                        gains.len()
-                    );
-                    return;
-                };
-                info!("setting manual gain to {g} (index {value_u})");
-                gain.tuner_manual = true;
-                gain.manual_gain = Some(g);
-                if c.set_tuner_gain(g).is_err() {
-                    warn!("failed to set tuner gain");
-                }
-            });
+        CMD_SET_DIRECT_SAMPLING => {
+            info!("setting direct sampling to {value_i}");
+            run(ctl, |c| c.set_direct_sampling(value_i))
+        }
+        CMD_SET_OFFSET_TUNING => {
+            info!("setting offset tuning {}", on_off(on));
+            run(ctl, |c| c.set_offset_tuning(on))
+        }
+        CMD_SET_RTL_XTAL => {
+            info!("setting RTL xtal to {value_u} Hz");
+            run(ctl, |c| c.set_xtal_freq(value_u, 0))
+        }
+        CMD_SET_TUNER_XTAL => {
+            info!("setting tuner xtal to {value_u} Hz");
+            run(ctl, |c| c.set_xtal_freq(0, value_u))
+        }
+        CMD_SET_GAIN_BY_INDEX => run(ctl, |c| {
+            let gains = c.tuner_gains();
+            // As upstream rtl_tcp: an out-of-range index is ignored.
+            let Some(&g) = gains.get(value_u as usize) else {
+                warn!(
+                    "gain index {value_u} out of range (tuner has {} gains)",
+                    gains.len()
+                );
+                return Ok(());
+            };
+            info!("setting tuner gain to {g} (index {value_u})");
+            c.set_tuner_gain(g)
+        }),
+        CMD_SET_BIAS_TEE => {
+            info!("setting bias tee {}", on_off(on));
+            run(ctl, |c| c.set_bias_tee(on))
         }
         _ => return CommandResult::Unsupported,
+    };
+    if let Some(Err(e)) = result {
+        warn!("{e}");
     }
     CommandResult::Handled
+}
+
+/// Run `op` on the device; `None` if the mutex is poisoned.
+fn run<T, R>(ctl: &std::sync::Mutex<T>, op: impl FnOnce(&mut T) -> R) -> Option<R> {
+    let mut out = None;
+    with_control(ctl, |c| out = Some(op(c)));
+    out
 }
 
 /// Spaces commands at least `min_interval` apart by waiting, never dropping.
@@ -423,8 +389,8 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
-    fn test_magic_packet_length() {
-        assert_eq!(MAGIC_PACKET.len(), 12);
+    fn test_dongle_info_length() {
+        assert_eq!(dongle_info(TunerType::R820t, 29).len(), 12);
     }
 
     #[test]
@@ -434,8 +400,15 @@ mod tests {
         assert_eq!(CMD_SET_GAIN_MODE, 0x03);
         assert_eq!(CMD_SET_TUNER_GAIN, 0x04);
         assert_eq!(CMD_SET_PPM, 0x05);
+        assert_eq!(CMD_SET_IF_GAIN, 0x06);
+        assert_eq!(CMD_SET_TEST_MODE, 0x07);
         assert_eq!(CMD_SET_AGC, 0x08);
+        assert_eq!(CMD_SET_DIRECT_SAMPLING, 0x09);
+        assert_eq!(CMD_SET_OFFSET_TUNING, 0x0a);
+        assert_eq!(CMD_SET_RTL_XTAL, 0x0b);
+        assert_eq!(CMD_SET_TUNER_XTAL, 0x0c);
         assert_eq!(CMD_SET_GAIN_BY_INDEX, 0x0d);
+        assert_eq!(CMD_SET_BIAS_TEE, 0x0e);
     }
 
     #[test]
@@ -444,11 +417,20 @@ mod tests {
     }
 
     #[test]
-    fn test_magic_packet_content() {
-        // "RTL0" + 5 (tuner type) + 0x1d (max gain)
-        assert_eq!(&MAGIC_PACKET[0..4], b"RTL0");
-        assert_eq!(&MAGIC_PACKET[4..8], &5u32.to_be_bytes());
-        assert_eq!(&MAGIC_PACKET[8..12], &0x1du32.to_be_bytes());
+    fn test_dongle_info_content() {
+        // "RTL0" + tuner type + gain count, as upstream rtl_tcp
+        assert_eq!(
+            &dongle_info(TunerType::R820t, 29),
+            b"RTL0\x00\x00\x00\x05\x00\x00\x00\x1d"
+        );
+        assert_eq!(
+            &dongle_info(TunerType::E4000, 14),
+            b"RTL0\x00\x00\x00\x01\x00\x00\x00\x0e"
+        );
+        assert_eq!(
+            &dongle_info(TunerType::Unknown, 0),
+            b"RTL0\x00\x00\x00\x00\x00\x00\x00\x00"
+        );
     }
 
     #[test]
@@ -579,6 +561,7 @@ mod tests {
     #[test]
     fn test_validate_tuner_gain_valid() {
         assert!(validate_tuner_gain(0).is_ok());
+        assert!(validate_tuner_gain(-10).is_ok()); // E4000 minimum
         assert!(validate_tuner_gain(30).is_ok());
         assert!(validate_tuner_gain(500).is_ok());
     }
@@ -587,7 +570,7 @@ mod tests {
     fn test_validate_tuner_gain_invalid() {
         assert!(validate_tuner_gain(TUNER_GAIN_MIN - 1).is_err());
         assert!(validate_tuner_gain(TUNER_GAIN_MAX + 1).is_err());
-        assert!(validate_tuner_gain(-10).is_err());
+        assert!(validate_tuner_gain(-101).is_err());
         assert!(validate_tuner_gain(600).is_err());
     }
 
@@ -618,16 +601,12 @@ mod tests {
 
     // --- Command handler tests ---
 
-    /// Models librtlsdr's two independent switches plus the tuner gain.
+    /// Records each librtlsdr call it receives.
     #[derive(Default, Debug)]
     struct MockTuner {
-        freq: u32,
-        rate: u32,
-        ppm: i32,
-        tuner_manual: bool,
-        rtl_agc: bool,
-        gain: i32,
+        calls: Vec<String>,
         gains: Vec<i32>,
+        fail: bool,
     }
 
     impl MockTuner {
@@ -640,165 +619,153 @@ mod tests {
                 ..Default::default()
             }
         }
+
+        fn call(&mut self, op: &'static str, args: String) -> device::Result<()> {
+            self.calls.push(format!("{op}({args})"));
+            if self.fail {
+                Err(device::DeviceError { op, code: -1 })
+            } else {
+                Ok(())
+            }
+        }
     }
 
     impl Tuner for MockTuner {
-        fn set_center_freq(&mut self, freq: u32) -> Result<(), ()> {
-            self.freq = freq;
-            Ok(())
+        fn set_center_freq(&mut self, f: u32) -> device::Result<()> {
+            self.call("center_freq", f.to_string())
         }
-        fn set_sample_rate(&mut self, rate: u32) -> Result<(), ()> {
-            self.rate = rate;
-            Ok(())
+        fn set_sample_rate(&mut self, r: u32) -> device::Result<()> {
+            self.call("sample_rate", r.to_string())
         }
-        fn set_ppm(&mut self, ppm: i32) -> Result<(), ()> {
-            self.ppm = ppm;
-            Ok(())
+        fn set_ppm(&mut self, p: i32) -> device::Result<()> {
+            self.call("ppm", p.to_string())
         }
-        fn enable_agc(&mut self) -> Result<(), ()> {
-            self.tuner_manual = false;
-            self.rtl_agc = true;
-            Ok(())
+        fn set_tuner_gain_mode(&mut self, m: bool) -> device::Result<()> {
+            self.call("tuner_gain_mode", m.to_string())
         }
-        fn disable_agc(&mut self) -> Result<(), ()> {
-            self.tuner_manual = true;
-            self.rtl_agc = false;
-            Ok(())
-        }
-        fn set_tuner_gain(&mut self, gain: i32) -> Result<(), ()> {
-            self.tuner_manual = true;
-            self.gain = gain;
-            Ok(())
-        }
-        fn tuner_gain(&self) -> i32 {
-            self.gain
+        fn set_tuner_gain(&mut self, g: i32) -> device::Result<()> {
+            self.call("tuner_gain", g.to_string())
         }
         fn tuner_gains(&self) -> Vec<i32> {
             self.gains.clone()
         }
+        fn set_tuner_if_gain(&mut self, s: i32, g: i32) -> device::Result<()> {
+            self.call("if_gain", format!("{s},{g}"))
+        }
+        fn set_testmode(&mut self, on: bool) -> device::Result<()> {
+            self.call("testmode", on.to_string())
+        }
+        fn set_agc_mode(&mut self, on: bool) -> device::Result<()> {
+            self.call("agc_mode", on.to_string())
+        }
+        fn set_direct_sampling(&mut self, m: i32) -> device::Result<()> {
+            self.call("direct_sampling", m.to_string())
+        }
+        fn set_offset_tuning(&mut self, on: bool) -> device::Result<()> {
+            self.call("offset_tuning", on.to_string())
+        }
+        fn set_xtal_freq(&mut self, r: u32, t: u32) -> device::Result<()> {
+            self.call("xtal_freq", format!("{r},{t}"))
+        }
+        fn set_bias_tee(&mut self, on: bool) -> device::Result<()> {
+            self.call("bias_tee", on.to_string())
+        }
     }
 
-    fn setup() -> (Mutex<MockTuner>, Mutex<GainState>) {
-        (
-            Mutex::new(MockTuner::r820t()),
-            Mutex::new(GainState::default()),
-        )
+    /// Send one command; return the calls it made.
+    fn send(ctl: &Mutex<MockTuner>, cmd: u8, v: u32) -> (CommandResult, Vec<String>) {
+        let r = handle_command(ctl, cmd, v.to_be_bytes());
+        (r, std::mem::take(&mut ctl.lock().unwrap().calls))
     }
 
-    fn send(ctl: &Mutex<MockTuner>, gs: &Mutex<GainState>, cmd: u8, v: u32) -> CommandResult {
-        handle_command(ctl, gs, cmd, v.to_be_bytes())
+    fn calls(cmd: u8, v: u32) -> Vec<String> {
+        let ctl = Mutex::new(MockTuner::r820t());
+        let (r, c) = send(&ctl, cmd, v);
+        assert_eq!(r, CommandResult::Handled);
+        c
     }
 
     #[test]
-    fn test_handle_basic_commands() {
-        let (ctl, gs) = setup();
+    fn test_every_command_maps_to_librtlsdr() {
+        // (command, payload, expected librtlsdr call) — as upstream rtl_tcp.c
+        let cases: &[(u8, u32, &str)] = &[
+            (0x01, 100_500_000, "center_freq(100500000)"),
+            (0x02, 2_048_000, "sample_rate(2048000)"),
+            (0x03, 1, "tuner_gain_mode(true)"),
+            (0x03, 0, "tuner_gain_mode(false)"),
+            (0x04, 297, "tuner_gain(297)"),
+            (0x05, (-5i32) as u32, "ppm(-5)"),
+            (0x07, 1, "testmode(true)"),
+            (0x08, 1, "agc_mode(true)"),
+            (0x08, 0, "agc_mode(false)"),
+            (0x09, 2, "direct_sampling(2)"),
+            (0x0a, 1, "offset_tuning(true)"),
+            (0x0b, 28_800_000, "xtal_freq(28800000,0)"),
+            (0x0c, 16_000_000, "xtal_freq(0,16000000)"),
+            (0x0e, 1, "bias_tee(true)"),
+            (0x0e, 0, "bias_tee(false)"),
+        ];
+        for &(cmd, v, want) in cases {
+            assert_eq!(calls(cmd, v), vec![want], "command {cmd:#04x} value {v}");
+        }
+    }
+
+    #[test]
+    fn test_if_gain_unpacks_stage_and_signed_gain() {
+        assert_eq!(calls(0x06, (3 << 16) | 120), vec!["if_gain(3,120)"]);
+        // gain -30 (0.1 dB) as a 16-bit two's complement value
         assert_eq!(
-            send(&ctl, &gs, CMD_SET_FREQUENCY, 100_500_000),
-            CommandResult::Handled
+            calls(0x06, (1 << 16) | (-30i16 as u16 as u32)),
+            vec!["if_gain(1,-30)"]
         );
-        send(&ctl, &gs, CMD_SET_SAMPLE_RATE, 2_048_000);
-        send(&ctl, &gs, CMD_SET_PPM, (-5i32) as u32);
-        let t = ctl.lock().unwrap();
-        assert_eq!((t.freq, t.rate, t.ppm), (100_500_000, 2_048_000, -5));
+    }
+
+    #[test]
+    fn test_gain_mode_and_rtl_agc_are_independent() {
+        // Each touches only its own switch.
+        assert_eq!(calls(CMD_SET_GAIN_MODE, 1), vec!["tuner_gain_mode(true)"]);
+        assert_eq!(calls(CMD_SET_AGC, 1), vec!["agc_mode(true)"]);
     }
 
     #[test]
     fn test_handle_gain_by_index() {
         // The command from the bug report: [13, 0, 0, 0, 20]
-        let (ctl, gs) = setup();
-        let r = handle_command(&ctl, &gs, 13, [0, 0, 0, 20]);
+        let ctl = Mutex::new(MockTuner::r820t());
+        let r = handle_command(&ctl, 13, [0, 0, 0, 20]);
         assert_eq!(r, CommandResult::Handled);
-        let t = ctl.lock().unwrap();
-        assert_eq!(t.gain, 372);
-        assert!(t.tuner_manual);
-        assert_eq!(gs.lock().unwrap().manual_gain, Some(372));
+        assert_eq!(ctl.lock().unwrap().calls, vec!["tuner_gain(372)"]);
     }
 
     #[test]
-    fn test_handle_gain_by_index_out_of_range_ignored() {
-        let (ctl, gs) = setup();
-        send(&ctl, &gs, CMD_SET_TUNER_GAIN, 100);
-        send(&ctl, &gs, CMD_SET_GAIN_BY_INDEX, 29);
-        assert_eq!(ctl.lock().unwrap().gain, 100);
+    fn test_gain_by_index_out_of_range_ignored() {
+        assert!(calls(CMD_SET_GAIN_BY_INDEX, 29).is_empty());
+        let ctl = Mutex::new(MockTuner::default()); // tuner with no gains
+        assert!(send(&ctl, CMD_SET_GAIN_BY_INDEX, 0).1.is_empty());
     }
 
     #[test]
-    fn test_handle_gain_by_index_no_gains() {
-        let ctl = Mutex::new(MockTuner::default());
-        let gs = Mutex::new(GainState::default());
-        assert_eq!(
-            send(&ctl, &gs, CMD_SET_GAIN_BY_INDEX, 0),
-            CommandResult::Handled
-        );
-        assert!(!ctl.lock().unwrap().tuner_manual);
+    fn test_invalid_values_not_sent_to_device() {
+        assert!(calls(CMD_SET_TUNER_GAIN, 600).is_empty());
+        assert!(calls(CMD_SET_FREQUENCY, u32::MAX).is_empty());
+        assert!(calls(CMD_SET_PPM, 1000).is_empty());
     }
 
     #[test]
-    fn test_rtl_agc_on_keeps_manual_gain() {
-        // SDR#-style: manual tuner gain plus RTL AGC on.
-        let (ctl, gs) = setup();
-        send(&ctl, &gs, CMD_SET_GAIN_MODE, 1);
-        send(&ctl, &gs, CMD_SET_TUNER_GAIN, 297);
-        send(&ctl, &gs, CMD_SET_AGC, 1);
-        let t = ctl.lock().unwrap();
-        assert!(t.tuner_manual, "RTL AGC must not switch the tuner to auto");
-        assert!(t.rtl_agc);
-        assert_eq!(t.gain, 297);
-    }
-
-    #[test]
-    fn test_rtl_agc_on_then_off_keeps_manual_gain() {
-        let (ctl, gs) = setup();
-        send(&ctl, &gs, CMD_SET_TUNER_GAIN, 297);
-        send(&ctl, &gs, CMD_SET_AGC, 1);
-        send(&ctl, &gs, CMD_SET_AGC, 0);
-        let t = ctl.lock().unwrap();
-        assert!(t.tuner_manual);
-        assert!(!t.rtl_agc);
-        assert_eq!(t.gain, 297);
-    }
-
-    #[test]
-    fn test_gain_mode_manual_keeps_rtl_agc() {
-        let (ctl, gs) = setup();
-        send(&ctl, &gs, CMD_SET_AGC, 1);
-        send(&ctl, &gs, CMD_SET_GAIN_MODE, 1);
-        let t = ctl.lock().unwrap();
-        assert!(t.tuner_manual);
-        assert!(t.rtl_agc, "gain mode must not switch the RTL AGC off");
-    }
-
-    #[test]
-    fn test_gain_mode_auto() {
-        let (ctl, gs) = setup();
-        send(&ctl, &gs, CMD_SET_TUNER_GAIN, 297);
-        send(&ctl, &gs, CMD_SET_GAIN_MODE, 0);
-        assert!(!ctl.lock().unwrap().tuner_manual);
-    }
-
-    #[test]
-    fn test_gain_mode_manual_without_gain_does_not_set_gain() {
-        let (ctl, gs) = setup();
-        ctl.lock().unwrap().gain = 123;
-        send(&ctl, &gs, CMD_SET_GAIN_MODE, 1);
-        let t = ctl.lock().unwrap();
-        assert!(t.tuner_manual);
-        assert_eq!(t.gain, 123);
-    }
-
-    #[test]
-    fn test_invalid_values_ignored() {
-        let (ctl, gs) = setup();
-        send(&ctl, &gs, CMD_SET_TUNER_GAIN, 600);
-        assert_eq!(gs.lock().unwrap().manual_gain, None);
-        assert!(!ctl.lock().unwrap().tuner_manual);
+    fn test_device_failure_is_still_handled() {
+        let ctl = Mutex::new(MockTuner {
+            fail: true,
+            ..MockTuner::r820t()
+        });
+        let (r, c) = send(&ctl, CMD_SET_BIAS_TEE, 1);
+        assert_eq!(r, CommandResult::Handled);
+        assert_eq!(c, vec!["bias_tee(true)"]);
     }
 
     #[test]
     fn test_unsupported_command() {
-        let (ctl, gs) = setup();
-        assert_eq!(send(&ctl, &gs, 0x0e, 1), CommandResult::Unsupported);
-        assert_eq!(send(&ctl, &gs, 0x00, 0), CommandResult::Unsupported);
+        let ctl = Mutex::new(MockTuner::r820t());
+        assert_eq!(send(&ctl, 0x0f, 1).0, CommandResult::Unsupported);
+        assert_eq!(send(&ctl, 0x00, 0).0, CommandResult::Unsupported);
     }
 
     // --- check_whitelist tests ---

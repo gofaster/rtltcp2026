@@ -125,6 +125,40 @@ fn main() {
                             let agc = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
                             info!("client command: SET_AGC agc={agc}");
                         }
+                        control::CMD_SET_IF_GAIN => {
+                            let v = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+                            let stage = v >> 16;
+                            let gain = (v & 0xffff) as u16 as i16;
+                            info!("client command: SET_IF_GAIN stage={stage} gain={gain}");
+                        }
+                        control::CMD_SET_TEST_MODE => {
+                            let on = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+                            info!("client command: SET_TEST_MODE on={on}");
+                        }
+                        control::CMD_SET_DIRECT_SAMPLING => {
+                            let mode = i32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+                            info!("client command: SET_DIRECT_SAMPLING mode={mode}");
+                        }
+                        control::CMD_SET_OFFSET_TUNING => {
+                            let on = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+                            info!("client command: SET_OFFSET_TUNING on={on}");
+                        }
+                        control::CMD_SET_RTL_XTAL => {
+                            let hz = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+                            info!("client command: SET_RTL_XTAL freq={hz}");
+                        }
+                        control::CMD_SET_TUNER_XTAL => {
+                            let hz = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+                            info!("client command: SET_TUNER_XTAL freq={hz}");
+                        }
+                        control::CMD_SET_GAIN_BY_INDEX => {
+                            let idx = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+                            info!("client command: SET_GAIN_BY_INDEX index={idx}");
+                        }
+                        control::CMD_SET_BIAS_TEE => {
+                            let on = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+                            info!("client command: SET_BIAS_TEE on={on}");
+                        }
                         control::CMD_CHAIN_DETECT => {
                             info!("client command: CHAIN_DETECT");
                         }

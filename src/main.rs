@@ -14,10 +14,12 @@ use clap::Parser;
 use listenfd::ListenFd;
 use tracing::{info, warn};
 
+type SharedController = Arc<Mutex<device::Controller>>;
 type EncryptionNonces = Arc<Mutex<Option<([u8; 12], [u8; 12])>>>;
 use tokio::sync::broadcast;
 
 mod control;
+mod device;
 mod encryption;
 mod error;
 mod proxy;
@@ -201,15 +203,12 @@ fn run_serve_single(args: Args) -> StdResult<(), RtlTcpError> {
     let stream_for_shutdown = Arc::new(Mutex::new(Some(stream.try_clone()?)));
     let stream_for_shutdown_ctrlc = stream_for_shutdown.clone();
 
-    let (ctl, mut reader) = rtlsdr_mt::open(args.device_index)
-        .map_err(|e| RtlTcpError::Device(format!("could not open RTL-SDR device: {e:?}")))?;
-    let ctl = Arc::new(Mutex::new(ctl));
+    let (ctl, mut reader, dongle_info) = open_device(args.device_index)?;
 
     let (sender, receiver) = sync_channel(1);
     let sender_ctrlc = sender.clone();
     let should_exit = Arc::new(AtomicBool::new(false));
     let should_exit_ctrlc = should_exit.clone();
-    let gain_state = Arc::new(Mutex::new(GainState::default()));
 
     ctrlc::set_handler(move || {
         info!("received signal, shutting down");
@@ -238,7 +237,6 @@ fn run_serve_single(args: Args) -> StdResult<(), RtlTcpError> {
         let ctl = ctl.clone();
         let should_exit = should_exit.clone();
         let unknown_command_count = unknown_command_count.clone();
-        let gain_state = gain_state.clone();
         let mut stream = stream.try_clone()?;
         move || {
             let mut buf = [0u8; COMMAND_HEADER_SIZE];
@@ -285,7 +283,7 @@ fn run_serve_single(args: Args) -> StdResult<(), RtlTcpError> {
 
                 // Space device commands out; never drop them.
                 rate_limiter.wait();
-                if handle_command(&ctl, &gain_state, cmd, payload) == CommandResult::Unsupported {
+                if handle_command(&ctl, cmd, payload) == CommandResult::Unsupported {
                     let mut count = unknown_command_count.lock().unwrap();
                     *count += 1;
                     warn!("recv unsupported command {buf:?} (total unknown commands: {count})");
@@ -309,7 +307,7 @@ fn run_serve_single(args: Args) -> StdResult<(), RtlTcpError> {
     });
 
     let mut buf_write_stream = BufWriter::with_capacity(args.tcp_buffers, stream);
-    buf_write_stream.write_all(MAGIC_PACKET)?;
+    buf_write_stream.write_all(&dongle_info)?;
     buf_write_stream.flush()?;
 
     let total_bytes_sent = Arc::new(AtomicU64::new(0));
@@ -348,6 +346,23 @@ fn run_serve_single(args: Args) -> StdResult<(), RtlTcpError> {
     Ok(())
 }
 
+/// Open the RTL-SDR and build the rtl_tcp connect header from its tuner.
+fn open_device(index: u32) -> StdResult<(SharedController, device::Reader, [u8; 12]), RtlTcpError> {
+    let (ctl, reader) = device::open(index)
+        .map_err(|e| RtlTcpError::Device(format!("could not open RTL-SDR device {index}: {e}")))?;
+    let tuner = ctl.tuner_type();
+    let gains = ctl.tuner_gains();
+    info!("tuner {tuner:?}, {} gain steps", gains.len());
+    if tuner == device::TunerType::Unknown {
+        warn!("tuner type unknown; clients may not offer gain control");
+    }
+    Ok((
+        Arc::new(Mutex::new(ctl)),
+        reader,
+        dongle_info(tuner, gains.len()),
+    ))
+}
+
 /// Multi-client serve mode with master+slave ports and broadcast fan-out to slaves
 fn run_serve_multi(args: Args) -> StdResult<(), RtlTcpError> {
     let read_timeout = Duration::from_secs(args.read_timeout);
@@ -364,11 +379,8 @@ fn run_serve_multi(args: Args) -> StdResult<(), RtlTcpError> {
         );
     }
 
-    let (ctl, mut reader) = rtlsdr_mt::open(args.device_index)
-        .map_err(|e| RtlTcpError::Device(format!("could not open RTL-SDR device: {e:?}")))?;
-    let ctl = Arc::new(Mutex::new(ctl));
-    let gain_state = Arc::new(Mutex::new(GainState::default()));
-    let magic_packet = MAGIC_PACKET;
+    let (ctl, mut reader, dongle_info) = open_device(args.device_index)?;
+    let magic_packet = &dongle_info[..];
 
     let (tx, _rx) = stream::new_broadcast(stream::DEFAULT_BROADCAST_CAPACITY);
     let should_exit = Arc::new(AtomicBool::new(false));
@@ -480,7 +492,6 @@ fn run_serve_multi(args: Args) -> StdResult<(), RtlTcpError> {
         let thread_ctl = spawn_master_control_thread(
             master_stream.try_clone()?,
             ctl.clone(),
-            gain_state.clone(),
             unknown_count,
             should_exit.clone(),
             read_timeout,
@@ -517,8 +528,7 @@ fn run_serve_multi(args: Args) -> StdResult<(), RtlTcpError> {
 #[allow(clippy::too_many_arguments)]
 fn spawn_master_control_thread(
     stream: TcpStream,
-    ctl: Arc<Mutex<rtlsdr_mt::Controller>>,
-    gain_state: Arc<Mutex<GainState>>,
+    ctl: Arc<Mutex<device::Controller>>,
     unknown_command_count: Arc<Mutex<u64>>,
     should_exit: Arc<AtomicBool>,
     read_timeout: Duration,
@@ -594,7 +604,7 @@ fn spawn_master_control_thread(
 
             // Space device commands out; never drop them.
             rate_limiter.wait();
-            if handle_command(&ctl, &gain_state, cmd, payload) == CommandResult::Unsupported {
+            if handle_command(&ctl, cmd, payload) == CommandResult::Unsupported {
                 let mut count = unknown_command_count.lock().unwrap();
                 *count += 1;
                 warn!("recv unsupported command {buf:?} (total unknown commands: {count})");
@@ -664,7 +674,7 @@ fn spawn_slave_acceptor(
 
 /// Spawn the cancel thread that listens for shutdown signal and cancels async reads
 fn spawn_cancel_thread(
-    ctl: Arc<Mutex<rtlsdr_mt::Controller>>,
+    ctl: Arc<Mutex<device::Controller>>,
     receiver: std::sync::mpsc::Receiver<()>,
     should_exit: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
