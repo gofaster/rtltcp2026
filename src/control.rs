@@ -355,6 +355,118 @@ fn run<T, R>(ctl: &std::sync::Mutex<T>, op: impl FnOnce(&mut T) -> R) -> Option<
     out
 }
 
+/// Parse a frequency or rate in Hz, accepting an optional k/M/G suffix and a
+/// decimal point, as upstream rtl_tcp does for `-f` and `-s`: "100M",
+/// "162.4M", "2.048M", "2048000".
+pub fn parse_hz(s: &str) -> Result<u32, String> {
+    let s = s.trim();
+    let (num, mult) = match s.chars().last() {
+        Some('k' | 'K') => (&s[..s.len() - 1], 1e3),
+        Some('m' | 'M') => (&s[..s.len() - 1], 1e6),
+        Some('g' | 'G') => (&s[..s.len() - 1], 1e9),
+        _ => (s, 1.0),
+    };
+    let value: f64 = num
+        .trim()
+        .parse()
+        .map_err(|_| format!("\"{s}\" is not a number of Hz (e.g. 100000000, 100M, 2.048M)"))?;
+    let hz = (value * mult).round();
+    if !(0.0..=u32::MAX as f64).contains(&hz) {
+        return Err(format!("{s} is out of range"));
+    }
+    Ok(hz as u32)
+}
+
+/// Parse a tuner gain in dB ("29.7", "0" for automatic) into tenths of a dB.
+pub fn parse_gain_db(s: &str) -> Result<i32, String> {
+    let db: f64 = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("\"{s}\" is not a gain in dB (e.g. 29.7, or 0 for automatic)"))?;
+    let tenths = (db * 10.0).round();
+    if !(TUNER_GAIN_MIN as f64..=TUNER_GAIN_MAX as f64).contains(&tenths) {
+        return Err(format!(
+            "gain {db} dB out of range ({} to {} dB)",
+            TUNER_GAIN_MIN / 10,
+            TUNER_GAIN_MAX / 10
+        ));
+    }
+    Ok(tenths as i32)
+}
+
+/// Sample rates librtlsdr accepts: 225001-300000 and 900001-3200000 Hz.
+pub fn validate_device_sample_rate(rate: u32) -> Result<(), String> {
+    if (225_001..=300_000).contains(&rate) || (900_001..=3_200_000).contains(&rate) {
+        Ok(())
+    } else {
+        Err(format!(
+            "sample rate {rate} Hz not supported (225001-300000 or 900001-3200000 Hz)"
+        ))
+    }
+}
+
+/// The supported gain closest to `tenths` (ties go to the lower one), or
+/// `None` if the tuner reports no gains.
+pub fn nearest_gain(gains: &[i32], tenths: i32) -> Option<i32> {
+    gains
+        .iter()
+        .copied()
+        .min_by_key(|g| ((*g - tenths).abs(), *g))
+}
+
+/// Device settings applied once at startup, from the command line, like
+/// upstream rtl_tcp's `-f`, `-s`, `-g`, `-P` and `-T`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StartupSettings {
+    pub frequency: u32,
+    pub sample_rate: u32,
+    /// Tenths of a dB; 0 = automatic gain.
+    pub gain: i32,
+    pub ppm: i32,
+    pub bias_tee: bool,
+}
+
+impl StartupSettings {
+    pub const DEFAULT_FREQUENCY: u32 = 100_000_000;
+    pub const DEFAULT_SAMPLE_RATE: u32 = 2_048_000;
+
+    /// Apply to the device. A failing call is logged and the rest still
+    /// applied, as upstream does.
+    pub fn apply<T: Tuner>(&self, ctl: &mut T) {
+        let warn_err = |r: device::Result<()>| {
+            if let Err(e) = r {
+                warn!("{e}");
+            }
+        };
+        if self.ppm != 0 {
+            info!("setting frequency correction to {} ppm", self.ppm);
+            warn_err(ctl.set_ppm(self.ppm));
+        }
+        info!("sampling at {} S/s", self.sample_rate);
+        warn_err(ctl.set_sample_rate(self.sample_rate));
+        info!("tuning to {} Hz", self.frequency);
+        warn_err(ctl.set_center_freq(self.frequency));
+        if self.gain == 0 {
+            info!("tuner gain set to automatic");
+            warn_err(ctl.set_tuner_gain_mode(false));
+        } else {
+            let gains = ctl.tuner_gains();
+            let gain = nearest_gain(&gains, self.gain).unwrap_or(self.gain);
+            info!(
+                "tuner gain set to {:.1} dB (requested {:.1} dB)",
+                gain as f64 / 10.0,
+                self.gain as f64 / 10.0
+            );
+            warn_err(ctl.set_tuner_gain_mode(true));
+            warn_err(ctl.set_tuner_gain(gain));
+        }
+        if self.bias_tee {
+            info!("activating bias-T on GPIO pin 0");
+        }
+        warn_err(ctl.set_bias_tee(self.bias_tee));
+    }
+}
+
 /// Spaces commands at least `min_interval` apart by waiting, never dropping.
 pub struct RateLimiter {
     last_command: Instant,
@@ -766,6 +878,112 @@ mod tests {
         let ctl = Mutex::new(MockTuner::r820t());
         assert_eq!(send(&ctl, 0x0f, 1).0, CommandResult::Unsupported);
         assert_eq!(send(&ctl, 0x00, 0).0, CommandResult::Unsupported);
+    }
+
+    // --- Startup settings (command-line flags) ---
+
+    #[test]
+    fn test_parse_hz() {
+        assert_eq!(parse_hz("100000000"), Ok(100_000_000));
+        assert_eq!(parse_hz("100M"), Ok(100_000_000));
+        assert_eq!(parse_hz("162.4m"), Ok(162_400_000));
+        assert_eq!(parse_hz("2.048M"), Ok(2_048_000));
+        assert_eq!(parse_hz("1090000k"), Ok(1_090_000_000));
+        assert_eq!(parse_hz("1.7G"), Ok(1_700_000_000));
+        assert_eq!(parse_hz("100e6"), Ok(100_000_000));
+        assert!(parse_hz("abc").is_err());
+        assert!(parse_hz("").is_err());
+        assert!(parse_hz("-5M").is_err());
+        assert!(parse_hz("5G").is_err()); // > u32::MAX
+    }
+
+    #[test]
+    fn test_parse_gain_db() {
+        assert_eq!(parse_gain_db("0"), Ok(0));
+        assert_eq!(parse_gain_db("29.7"), Ok(297));
+        assert_eq!(parse_gain_db("-1"), Ok(-10));
+        assert_eq!(parse_gain_db("49.6"), Ok(496));
+        assert!(parse_gain_db("51").is_err());
+        assert!(parse_gain_db("loud").is_err());
+    }
+
+    #[test]
+    fn test_validate_device_sample_rate() {
+        assert!(validate_device_sample_rate(2_048_000).is_ok());
+        assert!(validate_device_sample_rate(3_200_000).is_ok());
+        assert!(validate_device_sample_rate(250_000).is_ok());
+        assert!(validate_device_sample_rate(225_000).is_err());
+        assert!(validate_device_sample_rate(500_000).is_err());
+        assert!(validate_device_sample_rate(900_000).is_err());
+        assert!(validate_device_sample_rate(3_200_001).is_err());
+    }
+
+    #[test]
+    fn test_nearest_gain() {
+        let g = MockTuner::r820t().gains;
+        assert_eq!(nearest_gain(&g, 300), Some(297));
+        assert_eq!(nearest_gain(&g, 500), Some(496));
+        assert_eq!(nearest_gain(&g, -10), Some(0));
+        assert_eq!(nearest_gain(&[10, 20], 15), Some(10)); // tie -> lower
+        assert_eq!(nearest_gain(&[], 100), None);
+    }
+
+    fn startup(gain: i32, ppm: i32, bias_tee: bool) -> Vec<String> {
+        let mut t = MockTuner::r820t();
+        StartupSettings {
+            frequency: 162_400_000,
+            sample_rate: 2_400_000,
+            gain,
+            ppm,
+            bias_tee,
+        }
+        .apply(&mut t);
+        t.calls
+    }
+
+    #[test]
+    fn test_startup_defaults_auto_gain() {
+        assert_eq!(
+            startup(0, 0, false),
+            vec![
+                "sample_rate(2400000)",
+                "center_freq(162400000)",
+                "tuner_gain_mode(false)",
+                "bias_tee(false)",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_startup_manual_gain_ppm_bias_tee() {
+        assert_eq!(
+            startup(300, -3, true),
+            vec![
+                "ppm(-3)",
+                "sample_rate(2400000)",
+                "center_freq(162400000)",
+                "tuner_gain_mode(true)",
+                "tuner_gain(297)", // nearest supported step
+                "bias_tee(true)",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_startup_continues_after_device_error() {
+        let mut t = MockTuner {
+            fail: true,
+            ..MockTuner::r820t()
+        };
+        StartupSettings {
+            frequency: 1,
+            sample_rate: 2,
+            gain: 0,
+            ppm: 0,
+            bias_tee: false,
+        }
+        .apply(&mut t);
+        assert_eq!(t.calls.len(), 4);
     }
 
     // --- check_whitelist tests ---

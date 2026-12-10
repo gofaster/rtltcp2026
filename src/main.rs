@@ -31,7 +31,7 @@ use chacha20::cipher::{KeyIvInit, StreamCipher};
 #[derive(Parser, Debug)]
 #[clap(
     author,
-    version,
+    version = env!("RTLTCP_VERSION"),
     about = "an I/Q spectrum server for RTL2832 based DVB-T receivers",
     long_about = None
 )]
@@ -102,6 +102,42 @@ struct Args {
     /// IP whitelist (CIDR notation)
     #[clap(long)]
     whitelist: Vec<String>,
+
+    /// frequency to tune to at startup, in Hz; k/M/G suffixes accepted
+    /// (e.g. 162.4M) [default: 100M]
+    #[clap(short = 'f', long, value_parser = parse_hz)]
+    frequency: Option<u32>,
+
+    /// sample rate in Hz; k/M/G suffixes accepted [default: 2048000]
+    #[clap(long, alias = "sample-rate", value_parser = parse_hz)]
+    samplerate: Option<u32>,
+
+    /// tuner gain in dB, or 0 for automatic gain [default: 0]
+    #[clap(short = 'g', long, value_parser = parse_gain_db, allow_hyphen_values = true)]
+    gain: Option<i32>,
+
+    /// frequency correction in ppm [default: 0]
+    #[clap(short = 'P', long, allow_hyphen_values = true)]
+    ppm: Option<i32>,
+
+    /// enable bias-T on GPIO pin 0 (powers an active antenna or LNA)
+    #[clap(short = 'T', long)]
+    bias_tee: bool,
+}
+
+impl Args {
+    /// Startup device settings, with upstream rtl_tcp's defaults.
+    fn startup_settings(&self) -> StartupSettings {
+        StartupSettings {
+            frequency: self.frequency.unwrap_or(StartupSettings::DEFAULT_FREQUENCY),
+            sample_rate: self
+                .samplerate
+                .unwrap_or(StartupSettings::DEFAULT_SAMPLE_RATE),
+            gain: self.gain.unwrap_or(0),
+            ppm: self.ppm.unwrap_or(0),
+            bias_tee: self.bias_tee,
+        }
+    }
 }
 
 fn main() {
@@ -152,6 +188,25 @@ fn validate_args(args: &Args) -> StdResult<(), RtlTcpError> {
             "write_timeout must be greater than 0".to_string(),
         ));
     }
+    if args.mode == "proxy" {
+        let device_flags = [
+            ("--frequency", args.frequency.is_some()),
+            ("--samplerate", args.samplerate.is_some()),
+            ("--gain", args.gain.is_some()),
+            ("--ppm", args.ppm.is_some()),
+            ("--bias-tee", args.bias_tee),
+        ];
+        if let Some((flag, _)) = device_flags.iter().find(|(_, set)| *set) {
+            return Err(RtlTcpError::Config(format!(
+                "{flag} applies to serve mode only; in proxy mode the upstream server owns the device"
+            )));
+        }
+    } else {
+        let st = args.startup_settings();
+        validate_frequency(st.frequency).map_err(RtlTcpError::Config)?;
+        validate_device_sample_rate(st.sample_rate).map_err(RtlTcpError::Config)?;
+        validate_ppm(st.ppm).map_err(RtlTcpError::Config)?;
+    }
     if let Some(sp) = args.slave_port {
         if sp == args.master_port {
             return Err(RtlTcpError::Config(
@@ -195,7 +250,7 @@ fn run_serve_single(args: Args) -> StdResult<(), RtlTcpError> {
 
     // Open the device before listening, so a wrong --device fails at startup.
     // It stays open across clients, as in upstream rtl_tcp.
-    let (ctl, mut reader, dongle_info) = open_device(&args.device)?;
+    let (ctl, mut reader, dongle_info) = open_device(&args)?;
     let listener = bind_master_port(&args)?;
     // Non-blocking accept, so a signal between clients is noticed.
     listener.set_nonblocking(true)?;
@@ -415,9 +470,13 @@ fn stream_to_client(
     read_result.map_err(|e| RtlTcpError::Device(e.to_string()))
 }
 
-/// Open the RTL-SDR named by `--device` and build the rtl_tcp connect header
-/// from its tuner.
-fn open_device(spec: &str) -> StdResult<(SharedController, device::Reader, [u8; 12]), RtlTcpError> {
+/// Open the RTL-SDR named by `--device`, apply the startup settings
+/// (`--frequency`, `--samplerate`, `--gain`, `--ppm`, `--bias-tee`), and build
+/// the rtl_tcp connect header from its tuner.
+fn open_device(
+    args: &Args,
+) -> StdResult<(SharedController, device::Reader, [u8; 12]), RtlTcpError> {
+    let spec = args.device.as_str();
     let devices = device::list_devices();
     for d in &devices {
         info!(
@@ -430,7 +489,7 @@ fn open_device(spec: &str) -> StdResult<(SharedController, device::Reader, [u8; 
     if let Some(d) = devices.iter().find(|d| d.index == index) {
         info!("using device {index} (serial \"{}\")", d.serial);
     }
-    let (ctl, reader) = device::open(index)
+    let (mut ctl, reader) = device::open(index)
         .map_err(|e| RtlTcpError::Device(format!("could not open RTL-SDR device {index}: {e}")))?;
     let tuner = ctl.tuner_type();
     let gains = ctl.tuner_gains();
@@ -438,6 +497,7 @@ fn open_device(spec: &str) -> StdResult<(SharedController, device::Reader, [u8; 
     if tuner == device::TunerType::Unknown {
         warn!("tuner type unknown; clients may not offer gain control");
     }
+    args.startup_settings().apply(&mut ctl);
     Ok((
         Arc::new(Mutex::new(ctl)),
         reader,
@@ -461,7 +521,7 @@ fn run_serve_multi(args: Args) -> StdResult<(), RtlTcpError> {
         );
     }
 
-    let (ctl, mut reader, dongle_info) = open_device(&args.device)?;
+    let (ctl, mut reader, dongle_info) = open_device(&args)?;
     let magic_packet = &dongle_info[..];
 
     let (tx, _rx) = stream::new_broadcast(stream::DEFAULT_BROADCAST_CAPACITY);
@@ -1023,5 +1083,77 @@ mod tests {
         );
         // Old flag name still accepted
         assert_eq!(device_arg(&["rtltcp2026", "--device-index", "2"]), "2");
+    }
+
+    fn parse(argv: &[&str]) -> Args {
+        let mut full = vec!["rtltcp2026"];
+        full.extend_from_slice(argv);
+        Args::try_parse_from(full).unwrap()
+    }
+
+    #[test]
+    fn startup_flag_defaults_match_upstream() {
+        let st = parse(&[]).startup_settings();
+        assert_eq!(st.frequency, 100_000_000);
+        assert_eq!(st.sample_rate, 2_048_000);
+        assert_eq!(st.gain, 0);
+        assert_eq!(st.ppm, 0);
+        assert!(!st.bias_tee);
+    }
+
+    #[test]
+    fn startup_flags_long_and_short() {
+        let long = parse(&[
+            "--frequency",
+            "162.4M",
+            "--samplerate",
+            "2.4M",
+            "--gain",
+            "29.7",
+            "--ppm",
+            "-3",
+            "--bias-tee",
+        ]);
+        let short = parse(&[
+            "-f",
+            "162.4M",
+            "--sample-rate",
+            "2400000",
+            "-g",
+            "29.7",
+            "-P",
+            "-3",
+            "-T",
+        ]);
+        for a in [long, short] {
+            let st = a.startup_settings();
+            assert_eq!(st.frequency, 162_400_000);
+            assert_eq!(st.sample_rate, 2_400_000);
+            assert_eq!(st.gain, 297);
+            assert_eq!(st.ppm, -3);
+            assert!(st.bias_tee);
+            assert!(validate_args(&a).is_ok());
+        }
+    }
+
+    #[test]
+    fn startup_flag_errors() {
+        let bad = |argv: &[&str]| {
+            let mut full = vec!["rtltcp2026"];
+            full.extend_from_slice(argv);
+            match Args::try_parse_from(full) {
+                Err(_) => true,
+                Ok(a) => validate_args(&a).is_err(),
+            }
+        };
+        assert!(bad(&["-f", "abc"]));
+        assert!(bad(&["-f", "3G"])); // above the tuner range
+        assert!(bad(&["--samplerate", "500k"])); // librtlsdr rejects 300k-900k
+        assert!(bad(&["--samplerate", "4M"]));
+        assert!(bad(&["-g", "60"]));
+        assert!(bad(&["-P", "1000"]));
+        assert!(bad(&["--mode", "proxy", "--upstream", "h:1", "-f", "100M"]));
+        assert!(bad(&["--mode", "proxy", "--upstream", "h:1", "-T"]));
+        assert!(!bad(&["--mode", "proxy", "--upstream", "h:1"]));
     }
 }

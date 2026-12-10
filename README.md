@@ -139,6 +139,15 @@ Options:
       --read-timeout <READ_TIMEOUT>    socket read timeout in seconds [default: 30]
       --write-timeout <WRITE_TIMEOUT>  socket write timeout in seconds [default: 30]
       --whitelist <WHITELIST>          IP whitelist (CIDR notation)
+  -f, --frequency <FREQUENCY>          frequency to tune to at startup, in Hz; k/M/G
+                                       suffixes accepted (e.g. 162.4M) [default: 100M]
+      --samplerate <SAMPLERATE>        sample rate in Hz; k/M/G suffixes accepted
+                                       [default: 2048000]
+  -g, --gain <GAIN>                    tuner gain in dB, or 0 for automatic gain
+                                       [default: 0]
+  -P, --ppm <PPM>                      frequency correction in ppm [default: 0]
+  -T, --bias-tee                       enable bias-T on GPIO pin 0 (powers an active
+                                       antenna or LNA)
   -h, --help                           Print help
   -V, --version                        Print version
 ```
@@ -158,6 +167,25 @@ rtltcp2026                          # localhost:1234, device 0
 rtltcp2026 -p 8000                  # custom port
 rtltcp2026 --address 0.0.0.0        # all interfaces
 ```
+
+#### Initial device settings
+
+Like upstream `rtl_tcp`, the device is set up at startup; a client can change any of it afterwards with protocol commands:
+
+```bash
+rtltcp2026 -f 162.4M --samplerate 2.4M -g 29.7 -P 1   # AIS, manual gain, ppm correction
+rtltcp2026 -f 1090M --samplerate 2M -T                # ADS-B with a powered LNA
+```
+
+| Flag | rtl_tcp | Default | Notes |
+|------|---------|---------|-------|
+| `-f, --frequency` | `-f` | 100 MHz | Hz, with optional k/M/G suffix |
+| `--samplerate` (alias `--sample-rate`) | `-s` | 2048000 | Hz, with optional k/M/G suffix; 225001-300000 or 900001-3200000. `-s` is `--tcp-buffers` here |
+| `-g, --gain` | `-g` | 0 (automatic) | dB; the nearest gain the tuner supports is used |
+| `-P, --ppm` | `-P` | 0 | ppm, -200 to 200 |
+| `-T, --bias-tee` | `-T` | off | Puts DC on the antenna input. Only use it with an antenna or LNA that expects bias-T power |
+
+These flags apply to serve mode only; proxy mode rejects them, since the upstream server owns the device.
 
 The device is opened at startup, so a wrong `--device` is reported immediately. One client is served at a time; when it disconnects, the server keeps running and waits for the next one, as upstream `rtl_tcp` does. Settings the previous client made (frequency, gain, and so on) stay on the device until the next client changes them.
 
@@ -487,6 +515,8 @@ When `--key` or `--key-file` is provided in proxy mode, after chain detection th
 7. **A wrong `--device` fails at startup** in single-client mode, rather than when the first client connects.
 8. **Commands are no longer dropped by the rate limiter**; they are spaced at least 10ms apart instead.
 9. **Fatal errors go to stderr** as `rtltcp2026: <message>`.
+10. **The device is configured at startup** like upstream `rtl_tcp`: 100 MHz, 2.048 Msps, automatic gain, bias-T off, unless `-f`, `--samplerate`, `-g`, `-P` or `-T` say otherwise. Previously the device kept librtlsdr's defaults until a client sent commands.
+11. **`--version` shows the git tag** the binary was built from (e.g. `rtltcp2026 v0.11.0`, or `v0.11.0-2-gabc1234` for later commits); without git it shows the `Cargo.toml` version.
 
 ### From v0.8.x to v0.9.0
 

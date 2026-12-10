@@ -5,6 +5,8 @@
 - **All rtl_tcp commands (0x01-0x0e) implemented**, each mapped to the same librtlsdr call as upstream `rtl_tcp`. New: 0x06 IF gain, 0x07 test mode, 0x09 direct sampling (HF), 0x0a offset tuning, 0x0b RTL crystal frequency, 0x0c tuner crystal frequency, 0x0d gain by index, 0x0e bias tee. Clients such as SDR++, SDR# and GQRX send 0x0d from their gain sliders; it was previously logged as an unsupported command.
 - **Connect header reports the real tuner**: tuner type and gain-step count now come from the open device instead of being hardcoded to an R820T with 29 gains. Logged at startup.
 - `rtltcp-replay` decodes and logs the new commands.
+- **rtl_tcp-style startup flags**: `-f/--frequency` (default 100 MHz), `--samplerate` (default 2048000), `-g/--gain` in dB (default 0 = automatic), `-P/--ppm` (default 0) and `-T/--bias-tee`. Frequency and sample rate accept k/M/G suffixes (`162.4M`). Values are validated at startup; the sample rate against the ranges librtlsdr accepts. Rejected in proxy mode.
+- **`--version` reports the git tag** the binary was built from (`v0.11.0`, or `v0.11.0-N-g<hash>` after it), taken from the CI tag on release builds; falls back to the `Cargo.toml` version without git. A build warning flags a tag that doesn't match `Cargo.toml`.
 - `rtltcp-replay --port 0` binds a free port; the bound address is printed to stdout as `listening on <addr>`.
 - **Select the device by serial number**: `-d/--device` accepts a serial number (exact, unique prefix, or unique suffix) as well as an index, matched in the same order as upstream `rtl_tcp -d`. Found devices and the selected one are logged at startup. The flag was renamed from `--device-index`, which remains as an alias.
 
