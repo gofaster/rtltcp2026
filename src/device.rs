@@ -383,6 +383,13 @@ impl Controller {
 pub struct Reader(Arc<Handle>);
 
 impl Reader {
+    /// Discard samples buffered in the device.
+    pub fn reset_buffer(&mut self) -> Result<()> {
+        check("rtlsdr_reset_buffer", unsafe {
+            ffi::rtlsdr_reset_buffer(self.0 .0)
+        })
+    }
+
     /// Read samples until cancelled, calling `cb` with each chunk. `buf_len`
     /// of 0 uses librtlsdr's default. Blocks the calling thread.
     pub fn read_async<F>(&mut self, buf_num: u32, buf_len: u32, mut cb: F) -> Result<()>

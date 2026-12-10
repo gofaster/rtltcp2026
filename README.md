@@ -159,6 +159,8 @@ rtltcp2026 -p 8000                  # custom port
 rtltcp2026 --address 0.0.0.0        # all interfaces
 ```
 
+The device is opened at startup, so a wrong `--device` is reported immediately. One client is served at a time; when it disconnects, the server keeps running and waits for the next one, as upstream `rtl_tcp` does. Settings the previous client made (frequency, gain, and so on) stay on the device until the next client changes them.
+
 #### Multi-client serve: one USB, many consumers
 
 Start the server with a slave port:

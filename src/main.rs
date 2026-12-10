@@ -3,7 +3,7 @@ use std::io::BufWriter;
 use std::io::ErrorKind;
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::result::Result as StdResult;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -104,9 +104,17 @@ struct Args {
     whitelist: Vec<String>,
 }
 
-fn main() -> StdResult<(), RtlTcpError> {
+fn main() {
     tracing_subscriber::fmt::init();
     let args = Args::parse();
+    if let Err(e) = run(args) {
+        // stderr, like any CLI error (the log goes to stdout).
+        eprintln!("rtltcp2026: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run(args: Args) -> StdResult<(), RtlTcpError> {
     validate_args(&args)?;
 
     match args.mode.as_str() {
@@ -173,9 +181,6 @@ fn bind_master_port(args: &Args) -> StdResult<TcpListener, RtlTcpError> {
 
 /// Single-client serve mode (original behavior)
 fn run_serve_single(args: Args) -> StdResult<(), RtlTcpError> {
-    let read_timeout = Duration::from_secs(args.read_timeout);
-    let write_timeout = Duration::from_secs(args.write_timeout);
-
     // Warn when binding to all interfaces
     let is_all_interfaces = args.address == "0.0.0.0"
         || args.address == "::"
@@ -188,55 +193,115 @@ fn run_serve_single(args: Args) -> StdResult<(), RtlTcpError> {
         );
     }
 
-    let listener = bind_master_port(&args)?;
-    info!("waiting for connection…");
-    let (stream, addr) = listener.accept()?;
-
-    let client_ip = addr.ip().to_canonical().to_string();
-    if let Err(e) = check_whitelist(&client_ip, &args.whitelist) {
-        warn!(target: "rtltcp", "Connection from {client_ip} refused — not in whitelist");
-        return Err(e);
-    }
-
-    info!("connection from {addr}");
-    stream.set_read_timeout(Some(read_timeout))?;
-    stream.set_write_timeout(Some(write_timeout))?;
-
-    // Task 2.2: Clone the stream for signal-based shutdown.
-    // This allows the signal handler to interrupt blocking reads immediately,
-    // rather than waiting for the read timeout to expire.
-    let stream_for_shutdown = Arc::new(Mutex::new(Some(stream.try_clone()?)));
-    let stream_for_shutdown_ctrlc = stream_for_shutdown.clone();
-
+    // Open the device before listening, so a wrong --device fails at startup.
+    // It stays open across clients, as in upstream rtl_tcp.
     let (ctl, mut reader, dongle_info) = open_device(&args.device)?;
+    let listener = bind_master_port(&args)?;
+    // Non-blocking accept, so a signal between clients is noticed.
+    listener.set_nonblocking(true)?;
 
-    let (sender, receiver) = sync_channel(1);
-    let sender_ctrlc = sender.clone();
     let should_exit = Arc::new(AtomicBool::new(false));
-    let should_exit_ctrlc = should_exit.clone();
+    // The connected client's stream, so the signal handler can interrupt it.
+    let current_client: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
 
-    ctrlc::set_handler(move || {
-        info!("received signal, shutting down");
-        match sender_ctrlc.try_send(()) {
-            Ok(_) => {}
-            Err(_) => {
-                warn!("could not send exit signal, exiting immediately");
-                should_exit_ctrlc.store(true, Ordering::SeqCst);
+    ctrlc::set_handler({
+        let should_exit = should_exit.clone();
+        let current_client = current_client.clone();
+        // Weak: the handler lives until the process exits, and a strong
+        // reference would keep the device from being closed (and the kernel
+        // driver from being reattached) when the server returns.
+        let ctl = Arc::downgrade(&ctl);
+        move || {
+            info!("received signal, shutting down");
+            should_exit.store(true, Ordering::SeqCst);
+            // Stop the sample stream and unblock the control thread's read.
+            if let Some(ctl) = ctl.upgrade() {
+                with_control(&ctl, |c| c.cancel_async_read());
             }
-        }
-        // Task 2.2: Shutdown the TCP stream to interrupt any blocking reads.
-        // This causes read_exact to return immediately with a connection error,
-        // allowing the control thread to check should_exit and break cleanly.
-        if let Ok(stream_opt) = stream_for_shutdown_ctrlc.lock() {
-            if let Some(ref stream) = *stream_opt {
-                let _ = stream.shutdown(Shutdown::Both);
+            if let Ok(client) = current_client.lock() {
+                if let Some(ref stream) = *client {
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
             }
         }
     })
     .map_err(|e| RtlTcpError::Config(format!("could not set signal handler: {e}")))?;
 
-    // Task 2.3: Track unknown commands for better visibility
     let unknown_command_count = Arc::new(Mutex::new(0u64));
+
+    while !should_exit.load(Ordering::SeqCst) {
+        info!("waiting for connection…");
+        let Some((stream, addr)) = accept_until_exit(&listener, &should_exit) else {
+            break;
+        };
+
+        let client_ip = addr.ip().to_canonical().to_string();
+        if check_whitelist(&client_ip, &args.whitelist).is_err() {
+            warn!(target: "rtltcp", "Connection from {client_ip} refused — not in whitelist");
+            continue;
+        }
+        info!("connection from {addr}");
+
+        if let Err(e) = serve_single_client(
+            stream,
+            &args,
+            &ctl,
+            &mut reader,
+            &dongle_info,
+            &should_exit,
+            &current_client,
+            &unknown_command_count,
+        ) {
+            warn!("client {addr}: {e}");
+        }
+        info!("client {addr} done");
+    }
+
+    info!("rtltcp shut down successfully");
+    Ok(())
+}
+
+/// Accept the next connection on a non-blocking listener; `None` once
+/// `should_exit` is set.
+fn accept_until_exit(
+    listener: &TcpListener,
+    should_exit: &AtomicBool,
+) -> Option<(TcpStream, std::net::SocketAddr)> {
+    while !should_exit.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok(conn) => return Some(conn),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(100))
+            }
+            Err(e) => {
+                // e.g. a connection aborted before accept, or out of file
+                // descriptors: keep serving rather than exiting.
+                warn!("accept error: {e}");
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    None
+}
+
+/// Stream samples to one client and apply its commands, until it disconnects
+/// or the server is asked to exit. The device stays open for the next client.
+#[allow(clippy::too_many_arguments)]
+fn serve_single_client(
+    stream: TcpStream,
+    args: &Args,
+    ctl: &SharedController,
+    reader: &mut device::Reader,
+    dongle_info: &[u8; 12],
+    should_exit: &Arc<AtomicBool>,
+    current_client: &Arc<Mutex<Option<TcpStream>>>,
+    unknown_command_count: &Arc<Mutex<u64>>,
+) -> StdResult<(), RtlTcpError> {
+    // Accepted sockets may inherit the listener's non-blocking mode.
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(args.read_timeout)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(args.write_timeout)))?;
+    *current_client.lock().unwrap_or_else(|e| e.into_inner()) = Some(stream.try_clone()?);
 
     let thread_ctl = std::thread::spawn({
         let ctl = ctl.clone();
@@ -294,61 +359,60 @@ fn run_serve_single(args: Args) -> StdResult<(), RtlTcpError> {
                     warn!("recv unsupported command {buf:?} (total unknown commands: {count})");
                 }
             }
+            // The client is gone: stop streaming to it.
+            with_control(&ctl, |c| c.cancel_async_read());
             info!("control thread exiting");
         }
     });
 
-    let thread_cancel = std::thread::spawn({
-        let ctl = ctl.clone();
-        let should_exit = should_exit.clone();
-        move || {
-            let _ = receiver.recv();
-            info!("stopping read from device");
-            if let Ok(mut guard) = ctl.lock() {
-                guard.cancel_async_read();
-            }
-            should_exit.store(true, Ordering::SeqCst);
-        }
-    });
+    let result = stream_to_client(&stream, args, ctl, reader, dongle_info);
 
-    let mut buf_write_stream = BufWriter::with_capacity(args.tcp_buffers, stream);
-    buf_write_stream.write_all(&dongle_info)?;
-    buf_write_stream.flush()?;
-
-    let total_bytes_sent = Arc::new(AtomicU64::new(0));
-    let read_result = reader.read_async(args.buffers, 0, |bytes| {
-        let sent =
-            total_bytes_sent.fetch_add(bytes.len() as u64, Ordering::Relaxed) + bytes.len() as u64;
-        if let Err(e) = buf_write_stream.write_all(bytes) {
-            warn!("stream write failed after {sent} bytes, triggering shutdown: {e}",);
-            let _ = sender.try_send(());
-            return;
-        }
-        if let Err(e) = buf_write_stream.flush() {
-            warn!("flush failed after {sent} bytes, triggering shutdown: {e}",);
-            let _ = sender.try_send(());
-        }
-    });
-
-    // Signal cancel thread so it doesn't hang on recv() if read_async completes normally
-    let _ = sender.try_send(());
-
-    let final_bytes = total_bytes_sent.load(Ordering::Relaxed);
-    info!("read_async completed after sending {final_bytes} bytes");
-
-    if let Err(e) = read_result {
-        warn!("read_async error after {final_bytes} bytes: {e:?}");
-    }
-
-    if let Err(e) = thread_cancel.join() {
-        warn!("cancel thread panicked: {e:?}");
-    }
+    // Unblock the control thread if the stream ended first, then wait for it.
+    let _ = stream.shutdown(Shutdown::Both);
+    *current_client.lock().unwrap_or_else(|e| e.into_inner()) = None;
     if let Err(e) = thread_ctl.join() {
         warn!("control thread panicked: {e:?}");
     }
+    result
+}
 
-    info!("rtltcp shut down successfully");
-    Ok(())
+/// Send the connect header, then samples until the read is cancelled.
+fn stream_to_client(
+    stream: &TcpStream,
+    args: &Args,
+    ctl: &SharedController,
+    reader: &mut device::Reader,
+    dongle_info: &[u8; 12],
+) -> StdResult<(), RtlTcpError> {
+    let mut out = BufWriter::with_capacity(args.tcp_buffers, stream.try_clone()?);
+    out.write_all(dongle_info)?;
+    out.flush()?;
+
+    // Drop samples buffered while no client was connected, as upstream does.
+    if let Err(e) = reader.reset_buffer() {
+        warn!("{e}");
+    }
+
+    let mut sent: u64 = 0;
+    let mut failed = false;
+    let read_result = reader.read_async(args.buffers, 0, |bytes| {
+        if failed {
+            return; // cancel requested; librtlsdr may deliver a few more buffers
+        }
+        if let Err(e) = out.write_all(bytes).and_then(|()| out.flush()) {
+            if is_disconnect_err(&e) {
+                info!("client stopped receiving after {sent} bytes: {e}");
+            } else {
+                warn!("stream write failed after {sent} bytes: {e}");
+            }
+            failed = true;
+            with_control(ctl, |c| c.cancel_async_read());
+            return;
+        }
+        sent += bytes.len() as u64;
+    });
+    info!("sent {sent} bytes to client");
+    read_result.map_err(|e| RtlTcpError::Device(e.to_string()))
 }
 
 /// Open the RTL-SDR named by `--device` and build the rtl_tcp connect header
