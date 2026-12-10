@@ -14,6 +14,8 @@ use rtltcp2026::control;
 #[clap(name = "rtltcp-replay", about = "Replay a captured RTL_TCP stream")]
 struct Args {
     input: String,
+    /// TCP port to listen on; 0 picks a free one. The address actually bound
+    /// is printed to stdout as "listening on <addr>".
     #[clap(long, default_value_t = 1234)]
     port: u16,
     #[clap(long, default_value = "127.0.0.1")]
@@ -65,7 +67,17 @@ fn main() {
         }
     };
 
-    info!("listening on {}:{}", args.bind, args.port);
+    let local = match listener.local_addr() {
+        Ok(a) => a,
+        Err(e) => {
+            error!("failed to read bound address: {e}");
+            std::process::exit(1);
+        }
+    };
+    info!("listening on {local}");
+    // Machine-readable, for callers using --port 0 (e.g. tests).
+    println!("listening on {local}");
+    let _ = std::io::stdout().flush();
     let (mut client, addr) = match listener.accept() {
         Ok(c) => c,
         Err(e) => {
