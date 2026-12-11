@@ -1,40 +1,66 @@
+//! The encrypted chain's public API over real TCP sockets.
+
+use rtltcp2026::encryption::{proxy_handshake, upstream_handshake, KEY_LEN};
 use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::thread;
+use std::time::Duration;
 
-#[test]
-fn test_encrypted_roundtrip() {
-    let key = [0xABu8; 32];
-    let nonce = [0x42u8; 12];
-
-    let (w, r) = std::os::unix::net::UnixStream::pair().unwrap();
-    let mut enc_r = rtltcp2026::encryption::EncryptedReader::new(r, key, nonce);
-
-    let data = b"Hello, ChaCha20!";
-    {
-        let mut enc_w = rtltcp2026::encryption::EncryptedWriter::new(w, key, nonce);
-        enc_w.write_all(data).unwrap();
-        enc_w.flush().unwrap();
+fn tcp_pair() -> (TcpStream, TcpStream) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let (b, _) = l.accept().unwrap();
+    for s in [&a, &b] {
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     }
-
-    let mut buf = Vec::new();
-    enc_r.read_to_end(&mut buf).unwrap();
-    assert_eq!(&buf, data);
+    (a, b)
 }
 
 #[test]
-fn test_generate_nonce_unique() {
-    let n1 = rtltcp2026::encryption::generate_nonce();
-    let n2 = rtltcp2026::encryption::generate_nonce();
-    assert_ne!(n1, n2, "subsequent nonces should differ");
+fn samples_and_commands_roundtrip_over_tcp() {
+    let key = [0x42u8; KEY_LEN];
+    let (mut proxy, mut upstream) = tcp_pair();
+
+    let up = thread::spawn(move || {
+        let session = upstream_handshake(&mut upstream, &key).unwrap();
+        let (mut w, mut r) = session.split(upstream.try_clone().unwrap(), upstream);
+        for i in 0..10u8 {
+            w.write_all(&vec![i; 256 * 1024]).unwrap();
+        }
+        r.read_frame().unwrap()
+    });
+
+    let session = proxy_handshake(&mut proxy, &key).unwrap();
+    let (mut w, mut r) = session.split(proxy.try_clone().unwrap(), proxy);
+    for i in 0..10u8 {
+        assert_eq!(r.read_frame().unwrap(), vec![i; 256 * 1024]);
+    }
+    w.write_all(&[0x07, 0, 0, 0, 1]).unwrap();
+    assert_eq!(up.join().unwrap(), [0x07, 0, 0, 0, 1]);
 }
 
 #[test]
-fn test_nonce_exchange_works() {
-    let (mut a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
-    let key = [0x01u8; 32];
-    let h = thread::spawn(move || rtltcp2026::encryption::nonce_exchange(&mut b, key).unwrap());
-    let (my_a, peer_a) = rtltcp2026::encryption::nonce_exchange(&mut a, key).unwrap();
-    let (my_b, peer_b) = h.join().unwrap();
-    assert_eq!(my_a, peer_b);
-    assert_eq!(my_b, peer_a);
+fn data_on_the_wire_is_not_plaintext() {
+    let key = [0x11u8; KEY_LEN];
+    let (mut proxy, mut upstream) = tcp_pair();
+    let up = thread::spawn(move || {
+        let session = upstream_handshake(&mut upstream, &key).unwrap();
+        let (mut w, _) = session.split(upstream.try_clone().unwrap(), upstream);
+        w.write_all(&[0xAA; 4096]).unwrap();
+    });
+    proxy_handshake(&mut proxy, &key).unwrap();
+    up.join().unwrap();
+    let mut wire = vec![0u8; 4 + 4096 + 16];
+    proxy.read_exact(&mut wire).unwrap();
+    let aa = wire.iter().filter(|&&b| b == 0xAA).count();
+    assert!(aa < 100, "{aa} plaintext-looking bytes on the wire");
+}
+
+#[test]
+fn different_keys_fail_the_handshake() {
+    let (mut proxy, mut upstream) = tcp_pair();
+    let up = thread::spawn(move || upstream_handshake(&mut upstream, &[2u8; KEY_LEN]).is_ok());
+    let proxy_ok = proxy_handshake(&mut proxy, &[1u8; KEY_LEN]).is_ok();
+    assert!(!up.join().unwrap(), "upstream accepted a wrong key");
+    assert!(!proxy_ok, "proxy got a session with a wrong key");
 }

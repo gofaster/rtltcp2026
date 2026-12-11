@@ -1,84 +1,109 @@
 use crate::control;
-use chacha20::cipher::KeyIvInit;
-use chacha20::{ChaCha20, Key, Nonce};
-use std::io::{Read, Write};
+use crate::encryption::{self, Key, Session, HANDSHAKE_TIMEOUT};
+use crate::error::RtlTcpError;
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 use tracing::{debug, info};
 
 pub struct UpstreamConnection {
     pub stream: TcpStream,
+    /// The upstream answered the 0xF0 chain probe (it is an rtltcp2026 server).
     pub is_chain: bool,
-    #[allow(dead_code)]
-    pub read_cipher: Option<ChaCha20>,
-    pub write_cipher: Option<ChaCha20>,
+    /// Set when the link is encrypted; split it over the stream to read
+    /// samples and send commands.
+    pub session: Option<Session>,
     pub magic_packet: [u8; 12],
 }
 
+/// Connect to the upstream, detect an rtltcp2026 chain, and, when a key is
+/// given, establish the encrypted session.
+///
+/// Encryption must be configured the same way at both ends. A key on only
+/// one side, or different keys, is an error: nothing is sent unencrypted
+/// that was meant to be encrypted, and the upstream never acts on commands
+/// it cannot authenticate.
 pub fn connect_upstream(
     host: &str,
     port: u16,
-    key: Option<[u8; 32]>,
+    key: Option<Key>,
     timeout: Duration,
-) -> Result<UpstreamConnection, crate::error::RtlTcpError> {
+) -> Result<UpstreamConnection, RtlTcpError> {
     let addr = format!("{host}:{port}");
     info!("connecting to upstream {addr}");
-    let mut stream = TcpStream::connect(&addr).map_err(|e| {
-        crate::error::RtlTcpError::Network(format!("failed to connect upstream: {e}"))
-    })?;
+    let mut stream = TcpStream::connect(&addr)
+        .map_err(|e| RtlTcpError::Network(format!("failed to connect upstream: {e}")))?;
     stream.set_read_timeout(Some(timeout))?;
 
     let mut magic = [0u8; 12];
-    stream.read_exact(&mut magic).map_err(|e| {
-        crate::error::RtlTcpError::Network(format!("failed to read upstream magic: {e}"))
-    })?;
+    stream
+        .read_exact(&mut magic)
+        .map_err(|e| RtlTcpError::Network(format!("failed to read upstream magic: {e}")))?;
 
-    let probe = [control::CMD_CHAIN_DETECT, 0x50, 0x52, 0x4F, 0x58];
-    stream.write_all(&probe)?;
+    stream.write_all(&encryption::chain_probe())?;
 
     let mut ack = [0u8; 5];
-    let is_chain = match stream.read_exact(&mut ack) {
+    // None: not an rtltcp2026 upstream; Some(true): it requires encryption.
+    let upstream_encrypted = match stream.read_exact(&mut ack) {
         Ok(()) if ack[0] == control::CMD_CHAIN_DETECT => {
             info!("chain detection: upstream supports proxy protocol");
-            true
+            Some(encryption::ack_requires_encryption(&ack))
         }
         _ => {
             debug!("no chain detect ack, using plain TCP");
-            stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-            false
+            None
         }
     };
 
-    let encryption_key = if is_chain {
-        if let Some(enc_key) = key {
-            info!("performing encrypted handshake");
-            let (my_nonce, peer_nonce) = crate::encryption::nonce_exchange(&mut stream, enc_key)
-                .map_err(|e| {
-                    crate::error::RtlTcpError::Network(format!("nonce exchange failed: {e}"))
-                })?;
-            info!("encrypted chain established");
-            Some((enc_key, my_nonce, peer_nonce))
-        } else {
-            None
+    let session = match (key, upstream_encrypted) {
+        (Some(_), None) => {
+            return Err(RtlTcpError::Config(
+                "--key is set, but the upstream did not answer the chain probe, so it is not an \
+                 rtltcp2026 server that can encrypt"
+                    .into(),
+            ))
         }
-    } else {
-        None
+        (Some(_), Some(false)) => {
+            return Err(RtlTcpError::Config(
+                "--key is set, but the upstream has no key; start it with the same --key or \
+                 --key-file (and --slave-port)"
+                    .into(),
+            ))
+        }
+        (None, Some(true)) => return Err(RtlTcpError::Config(
+            "the upstream requires encryption; start the proxy with the same --key or --key-file"
+                .into(),
+        )),
+        (Some(key), Some(true)) => {
+            info!("performing encrypted handshake");
+            stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+            let session =
+                encryption::proxy_handshake(&mut stream, &key).map_err(handshake_error)?;
+            info!("encrypted chain established");
+            Some(session)
+        }
+        (None, _) => None,
     };
 
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    let (read_cipher, write_cipher) = match encryption_key {
-        Some((enc_key, my_nonce, peer_nonce)) => {
-            let r = ChaCha20::new(Key::from_slice(&enc_key), Nonce::from_slice(&peer_nonce));
-            let w = ChaCha20::new(Key::from_slice(&enc_key), Nonce::from_slice(&my_nonce));
-            (Some(r), Some(w))
-        }
-        None => (None, None),
-    };
     Ok(UpstreamConnection {
         stream,
-        is_chain,
-        read_cipher,
-        write_cipher,
+        is_chain: upstream_encrypted.is_some(),
+        session,
         magic_packet: magic,
+    })
+}
+
+/// Explain a failed handshake. The upstream closes the connection when our
+/// key differs from its own, so an early end means a key mismatch too.
+fn handshake_error(e: std::io::Error) -> RtlTcpError {
+    RtlTcpError::Config(match e.kind() {
+        ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => {
+            format!(
+                "the upstream closed the connection during the encrypted handshake; its key \
+                 probably differs from ours ({e})"
+            )
+        }
+        _ => format!("encrypted handshake failed: {e}"),
     })
 }

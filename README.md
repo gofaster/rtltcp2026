@@ -11,7 +11,7 @@ Fork of [niclashoyer/rtltcp](https://github.com/niclashoyer/rtltcp) with stabili
 ### Multi-Client Proxy Architecture (v0.9.0+)
 - **Serve mode** with a driver (master) connection and up to 10 read-only consumer (slave) connections. One USB device, many clients.
 - **Proxy mode** chains multiple rtltcp servers together, relaying IQ data across the network. Upstream chain detection uses a 0xF0 protocol probe.
-- **Optional ChaCha20 encryption** between chained proxies secures IQ data in transit.
+- **Optional authenticated encryption** (XChaCha20-Poly1305) between a proxy and its upstream protects IQ data and commands in transit.
 - **tokio::sync::broadcast** fan-out delivers identical IQ data to every connected client from a single USB read loop.
 
 ### Security Hardening
@@ -31,7 +31,7 @@ Fork of [niclashoyer/rtltcp](https://github.com/niclashoyer/rtltcp) with stabili
 
 ## Features
 - **Multi-client serve**: One USB device, one master client drives commands, up to 10 slave clients receive IQ data.
-- **Proxy chaining**: Chain rtltcp servers together. Supports optional ChaCha20 encryption between links.
+- **Proxy chaining**: Chain rtltcp servers together. Supports optional authenticated encryption (XChaCha20-Poly1305) between links.
 - **Chain detection**: Downstream proxies automatically detect upstream proxy support via 0xF0 protocol probe with 500ms timeout.
 - Custom error type prevents crashes on client disconnect or device errors.
 - Signal handler shuts down device resources and threads cleanly.
@@ -50,7 +50,7 @@ Fork of [niclashoyer/rtltcp](https://github.com/niclashoyer/rtltcp) with stabili
 - Client IP logged on connection for security auditing.
 - Server warns when binding to `0.0.0.0` or `::`.
 - **Multi-client**: Master connection drives hardware commands; slave connections are write-only (no hardware access).
-- **Proxy**: Upstream connection can optionally use ChaCha20 encryption with 32-byte key exchange.
+- **Proxy**: The upstream link can be encrypted and authenticated with a pre-shared 32-byte key. With a key, the upstream's master port only accepts an encrypted proxy holding the same key; other masters are disconnected before any command is applied.
 
 ### System Security
 - systemd service files restrict process capabilities, namespaces, and syscalls.
@@ -156,7 +156,7 @@ Options:
 
 **serve** (default) — Attach to a local RTL-SDR device. Accept one master client that drives commands and up to 10 slave clients that receive IQ data read-only.
 
-**proxy** — Connect to an upstream rtltcp server and relay IQ data to local clients. Optionally encrypt the upstream link with ChaCha20.
+**proxy** — Connect to an upstream rtltcp server and relay IQ data to local clients. Optionally encrypt the upstream link (XChaCha20-Poly1305, pre-shared key).
 
 ### Usage Examples
 
@@ -248,25 +248,35 @@ Connect read-only slaves to the proxy:
 
 #### Encrypted proxy chain
 
-Secure IQ data between proxies with ChaCha20:
+Encrypt and authenticate the link between a proxy and its upstream with a pre-shared key. **Both ends need the same key**, and the upstream must run multi-client serve mode (`--slave-port`):
 
 ```bash
-# Generate a 32-byte key
+# Generate a 32-byte key and copy it to both machines
 head -c 32 /dev/urandom > /etc/rtltcp/proxy.key
+chmod 600 /etc/rtltcp/proxy.key
 
-# Upstream SDR server
-rtltcp2026 --mode serve --master-port 9991
+# Upstream SDR server, with the key
+rtltcp2026 \
+  --mode serve \
+  --master-port 9991 \
+  --slave-port 9992 \
+  --key-file /etc/rtltcp/proxy.key
 
-# Downstream proxy with encryption
+# Downstream proxy, with the same key
 rtltcp2026 \
   --mode proxy \
   --master-port 1234 \
   --slave-port 1235 \
-  --upstream 127.0.0.1:9991 \
+  --upstream upstream-host:9991 \
   --key-file /etc/rtltcp/proxy.key
 ```
 
 Or provide the key as a hex string: `--key <64-hex-chars>`.
+
+- A key on only one end, or different keys, is an error: the proxy refuses to start with a message saying which, and the upstream applies no command it cannot authenticate.
+- With a key, the upstream's **master port only accepts an encrypted proxy**. A plain rtl_tcp client connecting there gets the header and is disconnected at its first command. The **slave port stays unencrypted** and read-only, so firewall it if the samples are sensitive.
+- The proxy's own master and slave ports are not encrypted; encryption covers the proxy ↔ upstream link.
+- Single-client serve mode has no encryption; `--key` is rejected there.
 
 #### Maximum slaves
 
@@ -500,7 +510,17 @@ In multi-client serve and proxy modes, the magic packet is cached and sent to ev
 
 ### Encryption Handshake
 
-When `--key` or `--key-file` is provided in proxy mode, after chain detection the two peers perform a nonce exchange: each generates a random 12-byte nonce via ChaCha20's `rand::thread_rng`, sends it, and receives the peer's nonce. Subsequent IQ data is encrypted/decrypted using ChaCha20 with the shared key and exchanged nonces.
+After the connect header, the proxy sends the 0xF0 chain probe. The upstream acks with `F0 00 00 00 <flags>`; bit 0 of `flags` is set when the upstream has a key and requires encryption. A key on only one side is detected here.
+
+With a key on both sides, the handshake follows:
+
+1. proxy → upstream: a random 16-byte session prefix
+2. upstream → proxy: a random 16-byte session prefix
+3. proxy → upstream, then upstream → proxy: a confirmation frame, which only verifies with the same key and binds both prefixes. A wrong key fails here.
+
+All later traffic is framed: a big-endian `u32` ciphertext length, then XChaCha20-Poly1305 ciphertext (plaintext plus a 16-byte tag). Each side's nonce is its session prefix followed by a 64-bit frame counter. Upstream → proxy frames carry I/Q samples; proxy → upstream frames carry whole 5-byte commands. A frame that fails authentication closes the connection.
+
+The format is implemented in `src/encryption.rs`. It replaces the unauthenticated ChaCha20 stream of earlier versions, which did not work and is not compatible.
 
 ## Migration Guide
 
@@ -517,6 +537,7 @@ When `--key` or `--key-file` is provided in proxy mode, after chain detection th
 9. **Fatal errors go to stderr** as `rtltcp2026: <message>`.
 10. **The device is configured at startup** like upstream `rtl_tcp`: 100 MHz, 2.048 Msps, automatic gain, bias-T off, unless `-f`, `--samplerate`, `-g`, `-P` or `-T` say otherwise. Previously the device kept librtlsdr's defaults until a client sent commands.
 11. **`--version` shows the git tag** the binary was built from (e.g. `rtltcp2026 v0.11.0`, or `v0.11.0-2-gabc1234` for later commits); without git it shows the `Cargo.toml` version.
+12. **Proxy encryption was redesigned and now works.** Earlier versions never decrypted samples at the proxy and could execute garbage commands on a key mismatch. The new format (XChaCha20-Poly1305, see "Encryption Handshake") is not compatible with the old one; update both ends. Give the upstream the same `--key`/`--key-file` as the proxy and run it with `--slave-port`; with a key, its master port only accepts encrypted proxies.
 
 ### From v0.8.x to v0.9.0
 
