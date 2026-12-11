@@ -311,7 +311,7 @@ fn run_serve_single(args: Args) -> StdResult<(), RtlTcpError> {
             // The device failed (e.g. unplugged): exit, so a supervisor can
             // restart us, rather than serve later clients a dead stream.
             Err(e @ RtlTcpError::Device(_)) => return Err(e),
-            Err(e) => warn!("client {addr}: {e}"),
+            Err(e) => log_client_error("client", addr, &e),
             Ok(()) => {}
         }
         info!("client {addr} done");
@@ -319,6 +319,20 @@ fn run_serve_single(args: Args) -> StdResult<(), RtlTcpError> {
 
     info!("rtltcp shut down successfully");
     Ok(())
+}
+
+/// Log why a client's handling ended early: info for a client that simply
+/// went away (e.g. reset before the header was sent), warn otherwise.
+fn log_client_error(role: &str, addr: std::net::SocketAddr, e: &RtlTcpError) {
+    if is_client_disconnect(e) {
+        info!("{role} {addr} disconnected: {e}");
+    } else {
+        warn!("{role} {addr}: {e}");
+    }
+}
+
+fn is_client_disconnect(e: &RtlTcpError) -> bool {
+    matches!(e, RtlTcpError::Io(io) if is_disconnect_err(io))
 }
 
 /// Accept the next connection on a non-blocking listener; `None` once
@@ -711,7 +725,7 @@ fn run_serve_multi(args: Args) -> StdResult<(), RtlTcpError> {
             Ok(())
         })();
         if let Err(e) = served {
-            warn!("master {addr}: {e}");
+            log_client_error("master", addr, &e);
         }
         info!("master disconnected, ready for reconnection");
 
@@ -1092,7 +1106,7 @@ fn run_proxy_multi(args: Args) -> StdResult<(), RtlTcpError> {
             Ok(())
         })();
         if let Err(e) = served {
-            warn!("master {addr}: {e}");
+            log_client_error("master", addr, &e);
         }
         info!("master disconnected, ready for reconnection");
 
@@ -1138,6 +1152,23 @@ fn parse_encryption_key(args: &Args) -> Result<Option<[u8; 32]>, RtlTcpError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_disconnect_errors_are_recognised() {
+        use std::io::Error;
+        assert!(is_client_disconnect(&RtlTcpError::Io(Error::from(
+            ErrorKind::ConnectionReset
+        ))));
+        assert!(is_client_disconnect(&RtlTcpError::Io(Error::from(
+            ErrorKind::BrokenPipe
+        ))));
+        assert!(!is_client_disconnect(&RtlTcpError::Io(Error::from(
+            ErrorKind::PermissionDenied
+        ))));
+        assert!(!is_client_disconnect(&RtlTcpError::Network(
+            "connection reset".into()
+        )));
+    }
 
     #[test]
     fn read_outcome_cancelled_is_ok() {
