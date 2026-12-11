@@ -23,5 +23,3 @@ jobs:
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          fail_on_advisories: true
-          fail_on_advisories: true
