@@ -4,7 +4,7 @@
 [![Crates.io](https://img.shields.io/crates/v/rtltcp2026.svg)](https://crates.io/crates/rtltcp2026)
 [![Rust Version](https://img.shields.io/badge/rust-1.75%2B-blue)](https://www.rust-lang.org)
 
-Fork of [dlasher/rtltcp2026](https://github.com/dlasher/rtltcp2026), which is a fork of [niclashoyer/rtltcp](https://github.com/niclashoyer/rtltcp) with stability, security, and performance improvements for production use.
+Fork of [dlasher/rtltcp2026](https://github.com/dlasher/rtltcp2026), which is a fork of [dlasher/rtltcp2026](https://github.com/dlasher/rtltcp2026), which is a fork of [niclashoyer/rtltcp](https://github.com/niclashoyer/rtltcp) with stability, security, and performance improvements for production use.
 
 ## Key Enhancements over Original
 
