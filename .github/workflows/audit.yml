@@ -10,16 +10,18 @@ on:
       - '**/Cargo.lock'
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   audit:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-      # Ensure that the latest version of Cargo is installed
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+      # Fails on vulnerabilities; unsound, unmaintained and yanked crates are
+      # only reported. Needs no write access, unlike rustsec/audit-check.
+      - name: Audit dependencies
+        run: cargo audit
