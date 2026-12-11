@@ -118,21 +118,26 @@ mod tests {
         ] {
             assert!(is_disconnect_err(&Error::from(kind)), "{kind:?}");
         }
-        assert!(!is_disconnect_err(&Error::from(ErrorKind::TimedOut)));
-        assert!(!is_disconnect_err(&Error::from(
-            ErrorKind::PermissionDenied
-        )));
+        for kind in [ErrorKind::TimedOut, ErrorKind::PermissionDenied] {
+            assert!(!is_disconnect_err(&Error::from(kind)), "{kind:?}");
+        }
     }
 
     #[test]
     fn test_writer_exits_when_client_closes() {
-        let (tx, _rx) = new_broadcast(16);
-        let rx = tx.subscribe();
-        let flag = AtomicBool::new(false);
+        let (tx, rx) = new_broadcast(16);
         let (r, w) = std::os::unix::net::UnixStream::pair().unwrap();
         drop(r);
         tx.send(vec![0x42; 32]).unwrap();
-        // Returns (rather than hanging) once the write hits EPIPE.
-        write_client_loop(w, rx, &flag);
+        // `tx` stays alive, so only the failed write can end the loop.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            write_client_loop(w, rx, &AtomicBool::new(false));
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("writer did not stop after the client closed");
+        drop(tx);
     }
 }

@@ -9,6 +9,7 @@ use tracing::{debug, error, info, warn};
 
 use rtltcp2026::capture;
 use rtltcp2026::control;
+use rtltcp2026::stream::is_disconnect_err;
 
 #[derive(Parser, Debug)]
 #[clap(name = "rtltcp-replay", about = "Replay a captured RTL_TCP stream")]
@@ -250,15 +251,4 @@ fn main() {
     client_quit.store(true, Ordering::SeqCst);
     let _ = cmd_thread.join();
     info!("replay complete");
-}
-
-fn is_disconnect_err(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        std::io::ErrorKind::UnexpectedEof
-            | std::io::ErrorKind::ConnectionReset
-            | std::io::ErrorKind::BrokenPipe
-            | std::io::ErrorKind::ConnectionAborted
-            | std::io::ErrorKind::NotConnected
-    )
 }
