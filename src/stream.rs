@@ -34,19 +34,31 @@ struct ClientTable {
     streams: HashMap<u64, TcpStream>,
 }
 
+/// A tracked client; dropping it stops tracking (and closes our copy of the
+/// socket), however the client's handling ends.
+pub struct Registration {
+    clients: OpenClients,
+    id: u64,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.clients.lock().streams.remove(&self.id);
+    }
+}
+
 impl OpenClients {
-    /// Track a client; call `remove` with the returned id when it leaves.
-    pub fn add(&self, stream: &TcpStream) -> std::io::Result<u64> {
+    /// Track a client until the returned registration is dropped.
+    pub fn add(&self, stream: &TcpStream) -> std::io::Result<Registration> {
         let stream = stream.try_clone()?;
         let mut table = self.lock();
         let id = table.next_id;
         table.next_id += 1;
         table.streams.insert(id, stream);
-        Ok(id)
-    }
-
-    pub fn remove(&self, id: u64) {
-        self.lock().streams.remove(&id);
+        Ok(Registration {
+            clients: self.clone(),
+            id,
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -202,12 +214,11 @@ mod tests {
 
         let clients = OpenClients::default();
         assert!(clients.is_empty());
-        let ida = clients.add(&a_srv).unwrap();
-        let idb = clients.add(&b_srv).unwrap();
-        assert_ne!(ida, idb);
+        let _reg_a = clients.add(&a_srv).unwrap();
+        let reg_b = clients.add(&b_srv).unwrap();
         assert_eq!(clients.len(), 2);
 
-        clients.remove(idb);
+        drop(reg_b);
         assert_eq!(clients.len(), 1);
         drop((b, b_srv));
 

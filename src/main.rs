@@ -652,71 +652,67 @@ fn run_serve_multi(args: Args) -> StdResult<(), RtlTcpError> {
 
     // Master reconnection loop (non-blocking accept so Ctrl-C can interrupt)
     master_listener.set_nonblocking(true)?;
-    loop {
-        if should_exit.load(Ordering::SeqCst) {
-            break;
-        }
-        let (master_stream, addr) = match master_listener.accept() {
-            Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(100));
-                continue;
-            }
-            Err(e) => return Err(RtlTcpError::Network(format!("master accept error: {e}"))),
-            Ok(conn) => conn,
-        };
+    while let Some((master_stream, addr)) = accept_until_exit(&master_listener, &should_exit) {
         let client_ip = addr.ip().to_canonical().to_string();
-        check_whitelist(&client_ip, &args.whitelist).map_err(|e| {
-            warn!("Connection from {client_ip} refused");
-            e
-        })?;
-        info!("master connected from {addr}");
-        master_stream.set_read_timeout(Some(read_timeout))?;
-        master_stream.set_write_timeout(Some(Duration::from_secs(args.write_timeout)))?;
-
-        let master_id = masters.add(&master_stream)?;
-
-        // Subscribe master to broadcast for IQ data
-        {
-            let mrx = tx.subscribe();
-            let mexit = should_exit.clone();
-            let mstream = master_stream.try_clone()?;
-            let enonces = encryption_nonces.clone();
-            let ekey = encryption_key;
-            thread::spawn(move || {
-                if let Some(key) = ekey {
-                    loop {
-                        if let Some((my_nonce, _)) = *enonces.lock().unwrap() {
-                            let ew = encryption::EncryptedWriter::new(mstream, key, my_nonce);
-                            return stream::write_client_loop(ew, mrx, &mexit);
-                        }
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                } else {
-                    stream::write_client_loop(mstream, mrx, &mexit);
-                }
-            });
+        if check_whitelist(&client_ip, &args.whitelist).is_err() {
+            warn!(target: "rtltcp", "Connection from {client_ip} refused — not in whitelist");
+            continue;
         }
+        info!("master connected from {addr}");
+        // A failure here concerns this client only: log it and keep serving.
+        let served = (|| -> StdResult<(), RtlTcpError> {
+            master_stream.set_nonblocking(false)?;
+            master_stream.set_read_timeout(Some(read_timeout))?;
+            master_stream.set_write_timeout(Some(Duration::from_secs(args.write_timeout)))?;
 
-        // Send magic packet
-        let mut bufw = BufWriter::with_capacity(args.tcp_buffers, master_stream.try_clone()?);
-        bufw.write_all(magic_packet)?;
-        bufw.flush()?;
+            let _registration = masters.add(&master_stream)?;
 
-        // Start master control thread
-        let unknown_count = Arc::new(Mutex::new(0u64));
-        let thread_ctl = spawn_master_control_thread(
-            master_stream.try_clone()?,
-            ctl.clone(),
-            unknown_count,
-            should_exit.clone(),
-            read_timeout,
-            encryption_key,
-            encryption_nonces.clone(),
-        );
+            // Subscribe master to broadcast for IQ data
+            {
+                let mrx = tx.subscribe();
+                let mexit = should_exit.clone();
+                let mstream = master_stream.try_clone()?;
+                let enonces = encryption_nonces.clone();
+                let ekey = encryption_key;
+                thread::spawn(move || {
+                    if let Some(key) = ekey {
+                        loop {
+                            if let Some((my_nonce, _)) = *enonces.lock().unwrap() {
+                                let ew = encryption::EncryptedWriter::new(mstream, key, my_nonce);
+                                return stream::write_client_loop(ew, mrx, &mexit);
+                            }
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                    } else {
+                        stream::write_client_loop(mstream, mrx, &mexit);
+                    }
+                });
+            }
 
-        // Wait for control thread (exits on master disconnect)
-        let _ = thread_ctl.join();
-        masters.remove(master_id);
+            // Send magic packet
+            let mut bufw = BufWriter::with_capacity(args.tcp_buffers, master_stream.try_clone()?);
+            bufw.write_all(magic_packet)?;
+            bufw.flush()?;
+
+            // Start master control thread
+            let unknown_count = Arc::new(Mutex::new(0u64));
+            let thread_ctl = spawn_master_control_thread(
+                master_stream.try_clone()?,
+                ctl.clone(),
+                unknown_count,
+                should_exit.clone(),
+                read_timeout,
+                encryption_key,
+                encryption_nonces.clone(),
+            );
+
+            // Wait for control thread (exits on master disconnect)
+            let _ = thread_ctl.join();
+            Ok(())
+        })();
+        if let Err(e) = served {
+            warn!("master {addr}: {e}");
+        }
         info!("master disconnected, ready for reconnection");
 
         if should_exit.load(Ordering::SeqCst) {
@@ -859,8 +855,8 @@ fn spawn_slave_acceptor(
                     }
                     info!("slave connected from {addr}");
                     stream.set_write_timeout(Some(Duration::from_secs(30))).ok();
-                    let id = match slaves.add(&stream) {
-                        Ok(id) => id,
+                    let registration = match slaves.add(&stream) {
+                        Ok(r) => r,
                         Err(e) => {
                             warn!("slave {addr}: {e}");
                             continue;
@@ -871,10 +867,9 @@ fn spawn_slave_acceptor(
                     let _ = bw.flush();
                     let rx = tx.subscribe();
                     let exit = should_exit.clone();
-                    let slaves = slaves.clone();
                     thread::spawn(move || {
                         stream::write_client_loop(stream, rx, &exit);
-                        slaves.remove(id);
+                        drop(registration);
                     });
                 }
                 Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
@@ -1015,93 +1010,90 @@ fn run_proxy_multi(args: Args) -> StdResult<(), RtlTcpError> {
     master_listener.set_nonblocking(true)?;
 
     // Master reconnection loop
-    loop {
-        if should_exit.load(Ordering::SeqCst) {
-            break;
-        }
-        let (mut master_stream, addr) = match master_listener.accept() {
-            Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(100));
-                continue;
-            }
-            Err(e) => return Err(RtlTcpError::Network(format!("master accept error: {e}"))),
-            Ok(conn) => conn,
-        };
+    while let Some((mut master_stream, addr)) = accept_until_exit(&master_listener, &should_exit) {
         let client_ip = addr.ip().to_canonical().to_string();
-        check_whitelist(&client_ip, &args.whitelist).map_err(|e| {
-            warn!("Connection from {client_ip} refused");
-            e
-        })?;
-        info!("master connected from {addr}");
-        master_stream.set_read_timeout(Some(read_timeout))?;
-        master_stream.set_write_timeout(Some(Duration::from_secs(args.write_timeout)))?;
-        let master_id = masters.add(&master_stream)?;
-
-        // Send cached magic packet to local master
-        let mut bufw = BufWriter::with_capacity(args.tcp_buffers, master_stream.try_clone()?);
-        bufw.write_all(&magic_packet)?;
-        bufw.flush()?;
-
-        // Subscribe master to broadcast for IQ data
-        {
-            let mrx = tx.subscribe();
-            let mexit = should_exit.clone();
-            let mstream = master_stream.try_clone()?;
-            thread::spawn(move || stream::write_client_loop(mstream, mrx, &mexit));
+        if check_whitelist(&client_ip, &args.whitelist).is_err() {
+            warn!(target: "rtltcp", "Connection from {client_ip} refused — not in whitelist");
+            continue;
         }
+        info!("master connected from {addr}");
+        // A failure here concerns this client only: log it and keep serving.
+        let served = (|| -> StdResult<(), RtlTcpError> {
+            master_stream.set_nonblocking(false)?;
+            master_stream.set_read_timeout(Some(read_timeout))?;
+            master_stream.set_write_timeout(Some(Duration::from_secs(args.write_timeout)))?;
+            let _registration = masters.add(&master_stream)?;
 
-        // Master control thread: forward commands upstream
-        let cexit = should_exit.clone();
-        let ustream = upstream_ctl_stream.clone();
-        let write_cipher = upstream_write_cipher.clone();
-        let thread_ctl = thread::spawn(move || {
-            let mut buf = [0u8; control::COMMAND_HEADER_SIZE];
-            let mut rl = control::RateLimiter::new(control::COMMAND_RATE_LIMIT_INTERVAL);
-            loop {
-                match master_stream.read_exact(&mut buf) {
-                    Ok(()) => {}
-                    Err(ref e)
-                        if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut =>
-                    {
-                        if cexit.load(Ordering::SeqCst) {
+            // Send cached magic packet to local master
+            let mut bufw = BufWriter::with_capacity(args.tcp_buffers, master_stream.try_clone()?);
+            bufw.write_all(&magic_packet)?;
+            bufw.flush()?;
+
+            // Subscribe master to broadcast for IQ data
+            {
+                let mrx = tx.subscribe();
+                let mexit = should_exit.clone();
+                let mstream = master_stream.try_clone()?;
+                thread::spawn(move || stream::write_client_loop(mstream, mrx, &mexit));
+            }
+
+            // Master control thread: forward commands upstream
+            let cexit = should_exit.clone();
+            let ustream = upstream_ctl_stream.clone();
+            let write_cipher = upstream_write_cipher.clone();
+            let thread_ctl = thread::spawn(move || {
+                let mut buf = [0u8; control::COMMAND_HEADER_SIZE];
+                let mut rl = control::RateLimiter::new(control::COMMAND_RATE_LIMIT_INTERVAL);
+                loop {
+                    match master_stream.read_exact(&mut buf) {
+                        Ok(()) => {}
+                        Err(ref e)
+                            if e.kind() == ErrorKind::WouldBlock
+                                || e.kind() == ErrorKind::TimedOut =>
+                        {
+                            if cexit.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(ref e) if is_disconnect_err(e) => {
+                            info!("master disconnected");
                             break;
                         }
-                        continue;
+                        Err(e) => {
+                            warn!("master read error: {e}");
+                            break;
+                        }
                     }
-                    Err(ref e) if is_disconnect_err(e) => {
-                        info!("master disconnected");
+                    if cexit.load(Ordering::SeqCst) {
                         break;
                     }
-                    Err(e) => {
-                        warn!("master read error: {e}");
+                    rl.wait();
+                    let mut guard = write_cipher.lock().unwrap_or_else(|e| {
+                        warn!("cipher lock poisoned, recovering");
+                        e.into_inner()
+                    });
+                    if let Some(ref mut cipher) = *guard {
+                        cipher.apply_keystream(&mut buf);
+                    }
+                    if let Ok(mut guard) = ustream.lock() {
+                        if let Err(e) = guard.write_all(&buf) {
+                            warn!("failed to forward command: {e}");
+                            break;
+                        }
+                    } else {
                         break;
                     }
                 }
-                if cexit.load(Ordering::SeqCst) {
-                    break;
-                }
-                rl.wait();
-                let mut guard = write_cipher.lock().unwrap_or_else(|e| {
-                    warn!("cipher lock poisoned, recovering");
-                    e.into_inner()
-                });
-                if let Some(ref mut cipher) = *guard {
-                    cipher.apply_keystream(&mut buf);
-                }
-                if let Ok(mut guard) = ustream.lock() {
-                    if let Err(e) = guard.write_all(&buf) {
-                        warn!("failed to forward command: {e}");
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-        });
+            });
 
-        // Wait for control thread (exits on master disconnect)
-        let _ = thread_ctl.join();
-        masters.remove(master_id);
+            // Wait for control thread (exits on master disconnect)
+            let _ = thread_ctl.join();
+            Ok(())
+        })();
+        if let Err(e) = served {
+            warn!("master {addr}: {e}");
+        }
         info!("master disconnected, ready for reconnection");
 
         if should_exit.load(Ordering::SeqCst) {
