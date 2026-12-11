@@ -1,5 +1,5 @@
 # Changelog
-## [0.11.0] - 2026-12-10
+## [0.11.0] - 2026-12-11
 
 ### Added
 - **All rtl_tcp commands (0x01-0x0e) implemented**, each mapped to the same librtlsdr call as upstream `rtl_tcp`. New: 0x06 IF gain, 0x07 test mode, 0x09 direct sampling (HF), 0x0a offset tuning, 0x0b RTL crystal frequency, 0x0c tuner crystal frequency, 0x0d gain by index, 0x0e bias tee. Clients such as SDR++, SDR# and GQRX send 0x0d from their gain sliders; it was previously logged as an unsupported command.
@@ -27,6 +27,9 @@
 - **Ctrl-C exits while a master is connected** (multi-client and proxy modes): the server waited for the master's command read, which only noticed shutdown after a command arrived, so an idle client that stayed connected kept the server running indefinitely. Shutdown now closes all client sockets, and the command read also checks for shutdown when it times out.
 - **No "Broken pipe" warning when a client disconnects** (multi-client and proxy modes): a client that hung up made the sample writer log `writer thread: write error, stopping: Broken pipe` as a warning. Disconnects are now logged at info level; other write errors are still warnings. Likewise, a client that resets right after connecting (before the header is sent) is logged at info as `<client|master> <addr> disconnected: …` in all modes, instead of as a warning.
 - **Negative tuner gains accepted**: 0x04 range widened from 0..500 to -100..500 tenths of a dB; the E4000's lowest gain is -1.0 dB.
+
+### Security
+- **Dependencies with known advisories updated**: `tracing-subscriber` 0.3.18 to 0.3.23 (RUSTSEC-2025-0055: logged input could inject ANSI escape sequences into the terminal) and `tokio` 1.52.3 to 1.53.3 (RUSTSEC-2026-0386: unsound `AsyncFd` constructors). The yanked `pin-project-lite` 0.2.17 is replaced by 0.2.19.
 
 ### Changed
 - **`chacha20` replaced by `chacha20poly1305`** (RustCrypto, same family) for the encrypted proxy chain. `rtltcp2026::encryption` has a new API (`proxy_handshake`, `upstream_handshake`, `Session`, `FrameWriter`, `FrameReader`); `EncryptedWriter`, `EncryptedReader` and the nonce-exchange functions were removed.
