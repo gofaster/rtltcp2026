@@ -843,16 +843,18 @@ fn spawn_slave_acceptor(
             if should_exit.load(Ordering::SeqCst) {
                 break;
             }
-            // Count connected slaves, not connections since startup.
-            if slaves.len() >= max_slaves {
-                thread::sleep(Duration::from_millis(100));
-                continue;
-            }
             match listener.accept() {
                 Ok((stream, addr)) => {
                     let ip = addr.ip().to_canonical().to_string();
                     if let Err(e) = check_whitelist(&ip, &whitelist) {
                         warn!("slave {ip} refused: {e}");
+                        continue;
+                    }
+                    // Count connected slaves, not connections since startup.
+                    // Over the limit, close the connection (dropping `stream`)
+                    // so the client sees a refusal rather than a silent hang.
+                    if slaves.len() >= max_slaves {
+                        warn!("slave {addr} refused: {max_slaves} slaves already connected (--max-slaves)");
                         continue;
                     }
                     info!("slave connected from {addr}");
