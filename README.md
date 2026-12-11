@@ -15,7 +15,7 @@ Fork of [niclashoyer/rtltcp](https://github.com/niclashoyer/rtltcp) with stabili
 - **tokio::sync::broadcast** fan-out delivers identical IQ data to every connected client from a single USB read loop.
 
 ### Security Hardening
-- Server enforces 30s read/write timeouts and 50ms command rate limiting to prevent connection exhaustion and flooding attacks.
+- Server enforces 30s read/write timeouts and space device commands at least 10ms apart (commands are delayed, never dropped) to prevent connection exhaustion and flooding attacks.
 - Protocol commands are bounds-checked before reaching hardware.
 - Default bind address is `127.0.0.1`, not all interfaces.
 - systemd service files ship with namespace isolation, capability dropping, and syscall filtering.
@@ -82,7 +82,7 @@ chmod +x /usr/local/bin/rtltcp2026
 
 Requirements:
 - Rust 1.75 or later
-- librtlsdr-dev
+- librtlsdr-dev 0.6.0 or later (found via pkg-config)
 - libsystemd-dev
 
 ```bash
@@ -130,13 +130,24 @@ Options:
       --upstream <UPSTREAM>            upstream rtltcp server (host:port) for proxy mode
       --key <KEY>                      hex-encoded 32-byte encryption key
       --key-file <KEY_FILE>            path to 32-byte raw encryption key file
-  -d, --device-index <DEVICE_INDEX>    device index [default: 0]
+  -d, --device <DEVICE>                device index, or serial number (exact, or a
+                                       unique prefix or suffix) [default: 0]
+                                       [aliases: device-index]
   -b, --buffers <BUFFERS>              number of decoding buffers [default: 15]
   -s, --tcp-buffers <TCP_BUFFERS>      tcp sending buffer size (bytes)
                                        [default: 512000, range: 1-10485760]
       --read-timeout <READ_TIMEOUT>    socket read timeout in seconds [default: 30]
       --write-timeout <WRITE_TIMEOUT>  socket write timeout in seconds [default: 30]
       --whitelist <WHITELIST>          IP whitelist (CIDR notation)
+  -f, --frequency <FREQUENCY>          frequency to tune to at startup, in Hz; k/M/G
+                                       suffixes accepted (e.g. 162.4M) [default: 100M]
+      --samplerate <SAMPLERATE>        sample rate in Hz; k/M/G suffixes accepted
+                                       [default: 2048000]
+  -g, --gain <GAIN>                    tuner gain in dB, or 0 for automatic gain
+                                       [default: 0]
+  -P, --ppm <PPM>                      frequency correction in ppm [default: 0]
+  -T, --bias-tee                       enable bias-T on GPIO pin 0 (powers an active
+                                       antenna or LNA)
   -h, --help                           Print help
   -V, --version                        Print version
 ```
@@ -156,6 +167,27 @@ rtltcp2026                          # localhost:1234, device 0
 rtltcp2026 -p 8000                  # custom port
 rtltcp2026 --address 0.0.0.0        # all interfaces
 ```
+
+#### Initial device settings
+
+Like upstream `rtl_tcp`, the device is set up at startup; a client can change any of it afterwards with protocol commands:
+
+```bash
+rtltcp2026 -f 162.4M --samplerate 2.4M -g 29.7 -P 1   # AIS, manual gain, ppm correction
+rtltcp2026 -f 1090M --samplerate 2M -T                # ADS-B with a powered LNA
+```
+
+| Flag | rtl_tcp | Default | Notes |
+|------|---------|---------|-------|
+| `-f, --frequency` | `-f` | 100 MHz | Hz, with optional k/M/G suffix |
+| `--samplerate` (alias `--sample-rate`) | `-s` | 2048000 | Hz, with optional k/M/G suffix; 225001-300000 or 900001-3200000. `-s` is `--tcp-buffers` here |
+| `-g, --gain` | `-g` | 0 (automatic) | dB; the nearest gain the tuner supports is used |
+| `-P, --ppm` | `-P` | 0 | ppm, -200 to 200 |
+| `-T, --bias-tee` | `-T` | off | Puts DC on the antenna input. Only use it with an antenna or LNA that expects bias-T power |
+
+These flags apply to serve mode only; proxy mode rejects them, since the upstream server owns the device.
+
+The device is opened at startup, so a wrong `--device` is reported immediately. One client is served at a time; when it disconnects, the server keeps running and waits for the next one, as upstream `rtl_tcp` does. Settings the previous client made (frequency, gain, and so on) stay on the device until the next client changes them.
 
 #### Multi-client serve: one USB, many consumers
 
@@ -263,7 +295,7 @@ rtltcp2026 \
   --master-port 1234 \
   --slave-port 1235 \
   --max-slaves 10 \
-  --device-index 0 \
+  --device 0 \
   --buffers 20 \
   --tcp-buffers 1024000 \
   --read-timeout 60 \
@@ -273,9 +305,18 @@ rtltcp2026 \
 #### Multiple device setup (legacy single-client)
 
 ```bash
-rtltcp2026 --device-index 0 --port 1234 &
-rtltcp2026 --device-index 1 --port 1235 &
+rtltcp2026 --device 0 --port 1234 &
+rtltcp2026 --device 1 --port 1235 &
 ```
+
+Indexes can change when dongles are re-plugged or the host reboots. To pin each server to a specific dongle, select it by serial number instead:
+
+```bash
+rtltcp2026 --device ADSB-1090 --port 1234 &
+rtltcp2026 --device AIS-162 --port 1235 &
+```
+
+`--device` is matched the way upstream `rtl_tcp -d` matches it: first as an index (if it is a number and in range), then as an exact serial, then as a serial prefix, then as a serial suffix. A prefix or suffix matching several dongles is rejected rather than picking one. Because a number is tried as an index first, a numeric serial such as `00000001` selects index 1 whenever that index exists. Many dongles ship with that serial, so give each one a unique, non-numeric serial with `rtl_eeprom -d <index> -s <serial>`. The devices found, and the one selected, are logged at startup. `--device-index` still works as an alias.
 
 ### Connect with an SDR Client
 
@@ -426,16 +467,24 @@ WantedBy=multi-user.target
 
 ## Protocol Commands
 
-The rtl-tcp protocol uses a 5-byte command format: `[command_byte][4-byte big-endian payload]`.
+The rtl-tcp protocol uses a 5-byte command format: `[command_byte][4-byte big-endian payload]`. Commands 0x01-0x0e match upstream `rtl_tcp`, each calling the same librtlsdr function. Whether a setting takes effect depends on the tuner (for example, offset tuning and IF gain only apply to some tuners); failures are logged.
 
 | Command | Code | Description | Payload | Valid Range |
 |---------|------|-------------|---------|-------------|
-| Set Frequency | 0x01 | Set center frequency | u32 (Hz, big-endian) | 0 - 2,200,000,000 |
-| Set Sample Rate | 0x02 | Set sample rate | u32 (Hz, big-endian) | 0 - 3,200,000 |
-| Set Gain Mode | 0x03 | Set gain mode | i32 (big-endian) | 0 = auto, >0 = manual |
-| Set Tuner Gain | 0x04 | Set manual gain | i32 (big-endian, dB*10) | 0 - 500 |
-| Set PPM | 0x05 | Set frequency correction | i32 (big-endian, ppm) | -200 - 200 |
-| Set AGC | 0x08 | Set automatic gain | u32 (big-endian) | 0 = off, 1 = on |
+| Set Frequency | 0x01 | Set center frequency | u32 (Hz) | 0 - 2,200,000,000 |
+| Set Sample Rate | 0x02 | Set sample rate | u32 (Hz) | 0 - 3,200,000 |
+| Set Gain Mode | 0x03 | Tuner gain mode | u32 | 0 = auto, nonzero = manual |
+| Set Tuner Gain | 0x04 | Set manual tuner gain | i32 (tenths of a dB) | -100 - 500 |
+| Set PPM | 0x05 | Set frequency correction | i32 (ppm) | -200 - 200 |
+| Set IF Gain | 0x06 | Set a tuner IF stage gain (E4000) | stage in high 16 bits, i16 gain (tenths of a dB) in low 16 | |
+| Set Test Mode | 0x07 | RTL2832 test mode (counter instead of samples) | u32 | 0 = off, nonzero = on |
+| Set AGC | 0x08 | RTL2832 digital AGC (independent of 0x03) | u32 | 0 = off, nonzero = on |
+| Set Direct Sampling | 0x09 | Direct sampling, for HF | i32 | 0 = off, 1 = I, 2 = Q |
+| Set Offset Tuning | 0x0a | Offset tuning (zero-IF tuners) | u32 | 0 = off, nonzero = on |
+| Set RTL Xtal | 0x0b | RTL2832 crystal frequency | u32 (Hz) | checked by librtlsdr |
+| Set Tuner Xtal | 0x0c | Tuner crystal frequency | u32 (Hz) | checked by librtlsdr |
+| Set Gain by Index | 0x0d | Set gain to the Nth supported value | u32 index | 0 - (gain count - 1); others ignored |
+| Set Bias Tee | 0x0e | Bias tee power on the antenna input | u32 | 0 = off, nonzero = on |
 | Chain Detect | 0xF0 | Probe for proxy chain support | magic "PROX" | (reserved) |
 
 The **Chain Detect** command (0xF0) is a reserved opcode not defined in the original rtl-tcp spec. It is used internally by proxy-mode servers to detect chain support: a downstream proxy sends `[0xF0, 0x50, 0x52, 0x4F, 0x58]` and expects `[0xF0, 0x00, 0x00, 0x00, 0x00]` back within 500ms. If no ACK arrives, the connection proceeds in plain TCP mode.
@@ -444,8 +493,8 @@ The **Chain Detect** command (0xF0) is a reserved opcode not defined in the orig
 
 On connect, the server sends a 12-byte magic packet:
 - Bytes 0-3: `"RTL0"` (magic identifier)
-- Bytes 4-7: Tuner type (big-endian u32, typically 5 for R820T)
-- Bytes 8-11: Maximum gain value (big-endian u32, typically 0x1d)
+- Bytes 4-7: Tuner type of the open device (big-endian u32; librtlsdr numbering: 1 = E4000, 2 = FC0012, 3 = FC0013, 4 = FC2580, 5 = R820T, 6 = R828D, 0 = unknown)
+- Bytes 8-11: Number of gain steps the tuner supports (big-endian u32, e.g. 29 for R820T). Clients use it for gain-by-index (0x0d).
 
 In multi-client serve and proxy modes, the magic packet is cached and sent to every connected client (master and slaves alike).
 
@@ -454,6 +503,20 @@ In multi-client serve and proxy modes, the magic packet is cached and sent to ev
 When `--key` or `--key-file` is provided in proxy mode, after chain detection the two peers perform a nonce exchange: each generates a random 12-byte nonce via ChaCha20's `rand::thread_rng`, sends it, and receives the peer's nonce. Subsequent IQ data is encrypted/decrypted using ChaCha20 with the shared key and exchanged nonces.
 
 ## Migration Guide
+
+### From v0.10.x to v0.11.0
+
+1. **librtlsdr 0.6.0 or newer is required**, found via `pkg-config` at build time (`librtlsdr-dev` on Debian/Ubuntu). The `rtlsdr_mt` and `rtlsdr_sys` crates are no longer used.
+2. **All rtl_tcp commands (0x01-0x0e) are supported.** Clients that previously logged "unsupported command" (for example for gain by index, 0x0d) now work.
+3. **0x03 (tuner gain mode) and 0x08 (RTL AGC) are independent**, as in upstream `rtl_tcp`. Previously each changed both.
+4. **The connect header reports the real tuner type and gain-step count** instead of always claiming an R820T with 29 gains.
+5. **`--device-index` is now `--device`** (`-d` unchanged) and also accepts a serial number. `--device-index` still works as an alias.
+6. **Single-client mode keeps running after the client disconnects** and waits for the next client. If you relied on it exiting (for example, restarting it per connection from a script or with systemd `Restart=`), it now stays up instead.
+7. **A wrong `--device` fails at startup** in single-client mode, rather than when the first client connects.
+8. **Commands are no longer dropped by the rate limiter**; they are spaced at least 10ms apart instead.
+9. **Fatal errors go to stderr** as `rtltcp2026: <message>`.
+10. **The device is configured at startup** like upstream `rtl_tcp`: 100 MHz, 2.048 Msps, automatic gain, bias-T off, unless `-f`, `--samplerate`, `-g`, `-P` or `-T` say otherwise. Previously the device kept librtlsdr's defaults until a client sent commands.
+11. **`--version` shows the git tag** the binary was built from (e.g. `rtltcp2026 v0.11.0`, or `v0.11.0-2-gabc1234` for later commits); without git it shows the `Cargo.toml` version.
 
 ### From v0.8.x to v0.9.0
 
@@ -477,7 +540,7 @@ Command-line invocations from v0.3.x work without changes.
 
 1. Default bind address changed from `[::]` to `127.0.0.1`. Add `--address 0.0.0.0` or `--address [::]` for network access.
 2. Protocol commands are validated. Out-of-range values are rejected silently.
-3. Rate limiting allows 1 command per 50ms minimum. Rapid sequences may be silently dropped.
+3. Rate limiting allows 1 command per 50ms minimum. Rapid sequences may be silently dropped. (Since v0.11.0, commands are delayed instead of dropped.)
 4. Read/write timeouts default to 30 seconds. Increase with `--read-timeout` and `--write-timeout` if needed.
 
 ### From v0.1.x to v0.2.x

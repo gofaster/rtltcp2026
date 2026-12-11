@@ -1,4 +1,34 @@
 # Changelog
+## [0.11.0] - 2026-12-10
+
+### Added
+- **All rtl_tcp commands (0x01-0x0e) implemented**, each mapped to the same librtlsdr call as upstream `rtl_tcp`. New: 0x06 IF gain, 0x07 test mode, 0x09 direct sampling (HF), 0x0a offset tuning, 0x0b RTL crystal frequency, 0x0c tuner crystal frequency, 0x0d gain by index, 0x0e bias tee. Clients such as SDR++, SDR# and GQRX send 0x0d from their gain sliders; it was previously logged as an unsupported command.
+- **Connect header reports the real tuner**: tuner type and gain-step count now come from the open device instead of being hardcoded to an R820T with 29 gains. Logged at startup.
+- `rtltcp-replay` decodes and logs the new commands.
+- **rtl_tcp-style startup flags**: `-f/--frequency` (default 100 MHz), `--samplerate` (default 2048000), `-g/--gain` in dB (default 0 = automatic), `-P/--ppm` (default 0) and `-T/--bias-tee`. Frequency and sample rate accept k/M/G suffixes (`162.4M`). Values are validated at startup; the sample rate against the ranges librtlsdr accepts. Rejected in proxy mode.
+- **`--version` reports the git tag** the binary was built from (`v0.11.0`, or `v0.11.0-N-g<hash>` after it), taken from the CI tag on release builds; falls back to the `Cargo.toml` version without git. A build warning flags a tag that doesn't match `Cargo.toml`.
+- `rtltcp-replay --port 0` binds a free port; the bound address is printed to stdout as `listening on <addr>`.
+- **Select the device by serial number**: `-d/--device` accepts a serial number (exact, unique prefix, or unique suffix) as well as an index, matched in the same order as upstream `rtl_tcp -d`. Found devices and the selected one are logged at startup. The flag was renamed from `--device-index`, which remains as an alias.
+
+### Fixed
+- **Single-client mode keeps listening after a disconnect**: previously the server exited when its client disconnected. It now waits for the next client, as upstream `rtl_tcp` does. The device stays open between clients, and buffered samples are discarded before each new client's stream. If the device fails (for example, is unplugged), the server exits with a device error, so a supervisor such as systemd can restart it, rather than serving later clients a dead stream.
+- **Wrong `--device` reported at startup in single-client mode**: the device was only opened when the first client connected, so a bad `--device` went unnoticed until then. It is now opened before the port is bound.
+- **A rejected (non-whitelisted) connection no longer stops the server**, in single-client, multi-client and proxy modes; it is dropped and the server keeps listening. Previously any host could stop a multi-client or proxy server by connecting to the master port. Transient accept errors, and errors setting up a master connection (for example, a client that resets immediately), are logged instead of stopping the server.
+- **Fatal errors printed readably on stderr** (`rtltcp2026: Device error: …`) instead of as a debug dump.
+- **Commands no longer dropped by the rate limiter**: Commands arriving less than the minimum interval apart were silently discarded, so part of a client's connect-time setup burst (frequency, sample rate, gain…) could be lost. They are now delayed instead, and the interval is lowered from 50ms to 10ms. Applies to serve and proxy modes.
+- **0x03 (tuner gain mode) and 0x08 (RTL AGC) are now independent**: Previously each changed both the tuner gain mode and the RTL2832 digital AGC, so turning RTL AGC on overrode a manual gain. Each now changes only its own setting, as upstream.
+- **Flaky replay tests**: the replay tests picked a "free" port, released it, then started replay on it, so parallel tests could connect to each other's replay. This showed up as intermittent "connection reset" failures and occasional indefinite hangs. Replay now binds port 0 itself and reports the address; test clients have read/write timeouts, waits are bounded, and the replay process is killed when a test fails instead of being left running.
+- **Multi-client mode exits when the device fails**: when the sample read ended with an error or on its own (for example, the dongle was unplugged), the read thread just stopped and the server kept accepting clients that got a header and no samples. It now closes all clients and exits with a device error, as single-client mode does, so a supervisor such as systemd can restart it.
+- **`--max-slaves` counts connected slaves** (multi-client and proxy modes): the limit counted every slave connection since startup and never went down, so once that many slaves had ever connected, new slaves were left hanging with no header even when none were connected. Closed slave sockets are now also released instead of being kept until shutdown. A slave connecting while the limit is reached is now refused: its connection is closed at once and a warning is logged, instead of it waiting with no header.
+- **Ctrl-C exits while a master is connected** (multi-client and proxy modes): the server waited for the master's command read, which only noticed shutdown after a command arrived, so an idle client that stayed connected kept the server running indefinitely. Shutdown now closes all client sockets, and the command read also checks for shutdown when it times out.
+- **No "Broken pipe" warning when a client disconnects** (multi-client and proxy modes): a client that hung up made the sample writer log `writer thread: write error, stopping: Broken pipe` as a warning. Disconnects are now logged at info level; other write errors are still warnings. Likewise, a client that resets right after connecting (before the header is sent) is logged at info as `<client|master> <addr> disconnected: …` in all modes, instead of as a warning.
+- **Negative tuner gains accepted**: 0x04 range widened from 0..500 to -100..500 tenths of a dB; the E4000's lowest gain is -1.0 dB.
+
+### Changed
+- **librtlsdr accessed directly** through a new `device` module (`src/device.rs`) instead of the `rtlsdr_mt` and `rtlsdr_sys` crates, which lack most of the calls above. Requires librtlsdr 0.6.0 or newer (for bias tee), found via pkg-config in a new `build.rs`. The tuner type is read as an integer rather than a Rust enum, so an unexpected value from the library is no longer undefined behaviour, and a panic in the sample callback aborts instead of unwinding into C.
+- Device command handling moved into a single `control::handle_command`, shared by single- and multi-client serve modes, with unit tests against a mock tuner covering every command.
+- `control::MAGIC_PACKET` replaced by `control::dongle_info(tuner, gain_count)`.
+
 ## [0.10.1] - 2026-05-24
 
 ### Fixed

@@ -9,11 +9,14 @@ use tracing::{debug, error, info, warn};
 
 use rtltcp2026::capture;
 use rtltcp2026::control;
+use rtltcp2026::stream::is_disconnect_err;
 
 #[derive(Parser, Debug)]
 #[clap(name = "rtltcp-replay", about = "Replay a captured RTL_TCP stream")]
 struct Args {
     input: String,
+    /// TCP port to listen on; 0 picks a free one. The address actually bound
+    /// is printed to stdout as "listening on <addr>".
     #[clap(long, default_value_t = 1234)]
     port: u16,
     #[clap(long, default_value = "127.0.0.1")]
@@ -65,7 +68,17 @@ fn main() {
         }
     };
 
-    info!("listening on {}:{}", args.bind, args.port);
+    let local = match listener.local_addr() {
+        Ok(a) => a,
+        Err(e) => {
+            error!("failed to read bound address: {e}");
+            std::process::exit(1);
+        }
+    };
+    info!("listening on {local}");
+    // Machine-readable, for callers using --port 0 (e.g. tests).
+    println!("listening on {local}");
+    let _ = std::io::stdout().flush();
     let (mut client, addr) = match listener.accept() {
         Ok(c) => c,
         Err(e) => {
@@ -124,6 +137,40 @@ fn main() {
                         control::CMD_SET_AGC => {
                             let agc = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
                             info!("client command: SET_AGC agc={agc}");
+                        }
+                        control::CMD_SET_IF_GAIN => {
+                            let v = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+                            let stage = v >> 16;
+                            let gain = (v & 0xffff) as u16 as i16;
+                            info!("client command: SET_IF_GAIN stage={stage} gain={gain}");
+                        }
+                        control::CMD_SET_TEST_MODE => {
+                            let on = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+                            info!("client command: SET_TEST_MODE on={on}");
+                        }
+                        control::CMD_SET_DIRECT_SAMPLING => {
+                            let mode = i32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+                            info!("client command: SET_DIRECT_SAMPLING mode={mode}");
+                        }
+                        control::CMD_SET_OFFSET_TUNING => {
+                            let on = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+                            info!("client command: SET_OFFSET_TUNING on={on}");
+                        }
+                        control::CMD_SET_RTL_XTAL => {
+                            let hz = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+                            info!("client command: SET_RTL_XTAL freq={hz}");
+                        }
+                        control::CMD_SET_TUNER_XTAL => {
+                            let hz = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+                            info!("client command: SET_TUNER_XTAL freq={hz}");
+                        }
+                        control::CMD_SET_GAIN_BY_INDEX => {
+                            let idx = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+                            info!("client command: SET_GAIN_BY_INDEX index={idx}");
+                        }
+                        control::CMD_SET_BIAS_TEE => {
+                            let on = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+                            info!("client command: SET_BIAS_TEE on={on}");
                         }
                         control::CMD_CHAIN_DETECT => {
                             info!("client command: CHAIN_DETECT");
@@ -204,15 +251,4 @@ fn main() {
     client_quit.store(true, Ordering::SeqCst);
     let _ = cmd_thread.join();
     info!("replay complete");
-}
-
-fn is_disconnect_err(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        std::io::ErrorKind::UnexpectedEof
-            | std::io::ErrorKind::ConnectionReset
-            | std::io::ErrorKind::BrokenPipe
-            | std::io::ErrorKind::ConnectionAborted
-            | std::io::ErrorKind::NotConnected
-    )
 }

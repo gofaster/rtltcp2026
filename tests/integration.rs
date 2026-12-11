@@ -65,7 +65,8 @@ fn help_shows_all_options() {
         "-p",
         "--master-port",
         "-d",
-        "--device-index",
+        "--device",
+        "device-index", // alias kept for existing scripts
         "-b",
         "--buffers",
         "-s",

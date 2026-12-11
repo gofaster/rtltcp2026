@@ -1,13 +1,110 @@
-use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::process::{Command, Stdio};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use rtltcp2026::capture::{self, CaptureChunk, CaptureHeader};
 
+/// A port with nothing listening on it, for the capture connection-failure
+/// test. Replay tests don't use this: they bind port 0 in the replay process
+/// itself, which can't race with other tests.
 fn find_free_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.local_addr().unwrap().port()
+}
+
+/// Upper bound on any single wait in these tests, so a bug fails the test
+/// instead of hanging it.
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A running `rtltcp-replay`, killed on drop so a failing test can't leave it
+/// behind.
+struct Replay {
+    child: Child,
+    addr: SocketAddr,
+}
+
+impl Replay {
+    /// Start replay on an OS-assigned port and wait until it is listening.
+    fn start(input: &str, speed: &str, stderr: Stdio) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rtltcp-replay"))
+            .args([input, "--port", "0", "--speed", speed])
+            .stdout(Stdio::piped())
+            .stderr(stderr)
+            .spawn()
+            .expect("failed to start replay");
+        let stdout = child.stdout.take().unwrap();
+        // Read the "listening on <addr>" line on a thread, so a replay that
+        // never prints it fails the test after TEST_TIMEOUT.
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = BufReader::new(stdout).read_line(&mut line);
+            let _ = tx.send(line);
+        });
+        let mut replay = Replay {
+            child,
+            addr: "0.0.0.0:0".parse().unwrap(),
+        };
+        let line = rx
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("replay did not report its listening address");
+        replay.addr = line
+            .trim()
+            .strip_prefix("listening on ")
+            .and_then(|a| a.parse().ok())
+            .unwrap_or_else(|| panic!("unexpected replay output: {line:?}"));
+        replay
+    }
+
+    /// Connect a client with read and write timeouts.
+    fn connect(&self) -> TcpStream {
+        let s = TcpStream::connect_timeout(&self.addr, TEST_TIMEOUT).expect("connect to replay");
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.set_write_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s
+    }
+
+    /// Wait for replay to exit on its own.
+    fn wait(mut self) -> ExitStatus {
+        wait_timeout(&mut self.child)
+    }
+}
+
+impl Drop for Replay {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Wait for `child` to exit, panicking after TEST_TIMEOUT. The caller's drop
+/// guard (or the OS, for unguarded children) cleans up after a panic.
+fn wait_timeout(child: &mut Child) -> ExitStatus {
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait().expect("wait on child") {
+            return status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("child process did not exit within {TEST_TIMEOUT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Run replay expecting it to exit with an error before serving anyone.
+fn replay_fails(input: &str) -> bool {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rtltcp-replay"))
+        .args([input, "--port", "0", "--speed", "0"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn failed");
+    !wait_timeout(&mut child).success()
 }
 
 fn create_capture_file(path: &str, chunks: &[CaptureChunk]) {
@@ -20,19 +117,6 @@ fn create_capture_file(path: &str, chunks: &[CaptureChunk]) {
         capture::write_chunk(&mut file, chunk).unwrap();
     }
     file.flush().unwrap();
-}
-
-fn connect_client(port: u16) -> TcpStream {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Ok(s) = TcpStream::connect(format!("127.0.0.1:{port}")) {
-            return s;
-        }
-        if Instant::now() > deadline {
-            panic!("timed out waiting for replay to start on port {port}");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
 }
 
 fn make_cap_path(prefix: &str, name: &str) -> String {
@@ -53,19 +137,8 @@ fn test_replay_magic_and_data() {
     }];
     create_capture_file(&cap_str, &chunks);
 
-    let port = find_free_port();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rtltcp-replay"))
-        .arg(&cap_str)
-        .arg("--port")
-        .arg(port.to_string())
-        .arg("--speed")
-        .arg("0")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("failed to start replay");
-
-    let mut client = connect_client(port);
+    let replay = Replay::start(&cap_str, "0", Stdio::null());
+    let mut client = replay.connect();
 
     let mut magic = [0u8; 12];
     client.read_exact(&mut magic).unwrap();
@@ -76,8 +149,7 @@ fn test_replay_magic_and_data() {
     assert_eq!(data, expected_data, "replayed data does not match");
 
     drop(client);
-    let status = child.wait().expect("replay process wait failed");
-    assert!(status.success(), "replay exited with error");
+    assert!(replay.wait().success(), "replay exited with error");
 }
 
 #[test]
@@ -89,27 +161,15 @@ fn test_replay_exits_cleanly_on_disconnect() {
     }];
     create_capture_file(&cap_str, &chunks);
 
-    let port = find_free_port();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rtltcp-replay"))
-        .arg(&cap_str)
-        .arg("--port")
-        .arg(port.to_string())
-        .arg("--speed")
-        .arg("0")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("failed to start replay");
-
-    let mut client = connect_client(port);
+    let replay = Replay::start(&cap_str, "0", Stdio::null());
+    let mut client = replay.connect();
 
     let mut magic = [0u8; 12];
     client.read_exact(&mut magic).unwrap();
     assert_eq!(&magic, b"RTL0\x00\x00\x00\x05\x00\x00\x00\x1d");
 
     drop(client);
-    let status = child.wait().expect("replay process wait failed");
-    assert!(status.success(), "replay exited with error");
+    assert!(replay.wait().success(), "replay exited with error");
 }
 
 #[test]
@@ -124,21 +184,10 @@ fn test_replay_logs_client_commands() {
         .collect();
     create_capture_file(&cap_str, &chunks);
 
-    let port = find_free_port();
     let log_path = std::env::temp_dir().join(format!("replay_cmd_log_{}", std::process::id()));
-
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rtltcp-replay"))
-        .arg(&cap_str)
-        .arg("--port")
-        .arg(port.to_string())
-        .arg("--speed")
-        .arg("1.0")
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(std::fs::File::create(&log_path).unwrap()))
-        .spawn()
-        .expect("failed to start replay");
-
-    let mut client = connect_client(port);
+    let log_file = std::fs::File::create(&log_path).unwrap();
+    let replay = Replay::start(&cap_str, "1.0", Stdio::from(log_file));
+    let mut client = replay.connect();
     let mut magic = [0u8; 12];
     client.read_exact(&mut magic).unwrap();
 
@@ -158,8 +207,7 @@ fn test_replay_logs_client_commands() {
     std::thread::sleep(Duration::from_secs(2));
 
     drop(client);
-    let status = child.wait().expect("replay wait failed");
-    assert!(status.success(), "replay exited with error");
+    assert!(replay.wait().success(), "replay exited with error");
 
     let log_content = std::fs::read_to_string(&log_path).unwrap_or_default();
     let _ = std::fs::remove_file(&log_path);
@@ -179,54 +227,21 @@ fn test_replay_logs_client_commands() {
 
 #[test]
 fn test_replay_missing_file_errors() {
-    let port = find_free_port();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rtltcp-replay"))
-        .arg("/nonexistent/path.bin")
-        .arg("--port")
-        .arg(port.to_string())
-        .arg("--speed")
-        .arg("0")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn failed");
-    assert!(!child.wait().unwrap().success());
+    assert!(replay_fails("/nonexistent/path.bin"));
 }
 
 #[test]
 fn test_replay_corrupted_file_errors() {
     let cap_str = make_cap_path("corrupt", "bad.bin");
     std::fs::write(&cap_str, b"NOTANRTLXFILE").unwrap();
-    let port = find_free_port();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rtltcp-replay"))
-        .arg(&cap_str)
-        .arg("--port")
-        .arg(port.to_string())
-        .arg("--speed")
-        .arg("0")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn failed");
-    assert!(!child.wait().unwrap().success());
+    assert!(replay_fails(&cap_str));
 }
 
 #[test]
 fn test_replay_empty_file_errors() {
     let cap_str = make_cap_path("empty", "empty.bin");
     std::fs::write(&cap_str, b"").unwrap();
-    let port = find_free_port();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rtltcp-replay"))
-        .arg(&cap_str)
-        .arg("--port")
-        .arg(port.to_string())
-        .arg("--speed")
-        .arg("0")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn failed");
-    assert!(!child.wait().unwrap().success());
+    assert!(replay_fails(&cap_str));
 }
 
 #[test]
@@ -244,7 +259,7 @@ fn test_capture_connection_failure_errors() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn failed");
-    assert!(!child.wait().unwrap().success());
+    assert!(!wait_timeout(&mut child).success());
 }
 
 #[test]
@@ -254,5 +269,5 @@ fn test_replay_invalid_args_rejected() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn failed");
-    assert!(!child.wait().unwrap().success());
+    assert!(!wait_timeout(&mut child).success());
 }
