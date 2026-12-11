@@ -26,7 +26,7 @@ mod proxy;
 pub mod stream;
 use crate::control::*;
 use crate::error::RtlTcpError;
-use crate::stream::is_disconnect_err;
+use crate::stream::{is_disconnect_err, OpenClients};
 use chacha20::cipher::{KeyIvInit, StreamCipher};
 
 #[derive(Parser, Debug)]
@@ -578,18 +578,24 @@ fn run_serve_multi(args: Args) -> StdResult<(), RtlTcpError> {
     let (tx, _rx) = stream::new_broadcast(stream::DEFAULT_BROADCAST_CAPACITY);
     let should_exit = Arc::new(AtomicBool::new(false));
     let (sender, receiver) = sync_channel(1);
-    let all_streams: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+    let masters = OpenClients::default();
+    let slaves = OpenClients::default();
     let encryption_key = parse_encryption_key(&args)?;
     let encryption_nonces: EncryptionNonces = Arc::new(Mutex::new(None));
 
-    // Signal handler: sets exit flag
+    // Signal handler: sets the exit flag and closes client sockets, which
+    // unblocks the master's command read.
     ctrlc::set_handler({
         let s = sender.clone();
         let exit = should_exit.clone();
+        let masters = masters.clone();
+        let slaves = slaves.clone();
         move || {
             info!("received signal, shutting down");
             let _ = s.try_send(());
             exit.store(true, Ordering::SeqCst);
+            masters.shutdown_all();
+            slaves.shutdown_all();
         }
     })
     .map_err(|e| RtlTcpError::Config(format!("could not set signal handler: {e}")))?;
@@ -611,7 +617,7 @@ fn run_serve_multi(args: Args) -> StdResult<(), RtlTcpError> {
         args.max_slaves,
         args.tcp_buffers,
         should_exit.clone(),
-        all_streams.clone(),
+        slaves.clone(),
     );
 
     // Cancel thread (listens for shutdown signal)
@@ -651,7 +657,7 @@ fn run_serve_multi(args: Args) -> StdResult<(), RtlTcpError> {
         master_stream.set_read_timeout(Some(read_timeout))?;
         master_stream.set_write_timeout(Some(Duration::from_secs(args.write_timeout)))?;
 
-        all_streams.lock().unwrap().push(master_stream.try_clone()?);
+        let master_id = masters.add(&master_stream)?;
 
         // Subscribe master to broadcast for IQ data
         {
@@ -694,6 +700,7 @@ fn run_serve_multi(args: Args) -> StdResult<(), RtlTcpError> {
 
         // Wait for control thread (exits on master disconnect)
         let _ = thread_ctl.join();
+        masters.remove(master_id);
         info!("master disconnected, ready for reconnection");
 
         if should_exit.load(Ordering::SeqCst) {
@@ -706,12 +713,8 @@ fn run_serve_multi(args: Args) -> StdResult<(), RtlTcpError> {
     let _ = thread_cancel.join();
     let _ = read_thread.join();
 
-    {
-        let streams = all_streams.lock().unwrap();
-        for s in streams.iter() {
-            let _ = s.shutdown(Shutdown::Both);
-        }
-    }
+    masters.shutdown_all();
+    slaves.shutdown_all();
 
     info!("multi-client serve shut down");
     Ok(())
@@ -743,6 +746,9 @@ fn spawn_master_control_thread(
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                    if should_exit.load(Ordering::SeqCst) {
+                        break;
+                    }
                     continue;
                 }
                 Err(e) if is_disconnect_err(&e) => {
@@ -811,16 +817,16 @@ fn spawn_slave_acceptor(
     max_slaves: usize,
     tcp_buffers: usize,
     should_exit: Arc<AtomicBool>,
-    all_streams: Arc<Mutex<Vec<TcpStream>>>,
+    slaves: OpenClients,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         listener.set_nonblocking(true).ok();
-        let mut count = 0usize;
         loop {
             if should_exit.load(Ordering::SeqCst) {
                 break;
             }
-            if count >= max_slaves {
+            // Count connected slaves, not connections since startup.
+            if slaves.len() >= max_slaves {
                 thread::sleep(Duration::from_millis(100));
                 continue;
             }
@@ -833,19 +839,23 @@ fn spawn_slave_acceptor(
                     }
                     info!("slave connected from {addr}");
                     stream.set_write_timeout(Some(Duration::from_secs(30))).ok();
-                    all_streams
-                        .lock()
-                        .unwrap()
-                        .push(stream.try_clone().unwrap());
+                    let id = match slaves.add(&stream) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            warn!("slave {addr}: {e}");
+                            continue;
+                        }
+                    };
                     let mut bw = BufWriter::with_capacity(tcp_buffers, stream.try_clone().unwrap());
                     let _ = bw.write_all(&magic);
                     let _ = bw.flush();
                     let rx = tx.subscribe();
                     let exit = should_exit.clone();
-                    // stream is the original TCP stream (not a clone) — the previous try_clone() calls
-                    // produced independent FDs that are now owned by all_streams and the dropped BufWriter
-                    thread::spawn(move || stream::write_client_loop(stream, rx, &exit));
-                    count += 1;
+                    let slaves = slaves.clone();
+                    thread::spawn(move || {
+                        stream::write_client_loop(stream, rx, &exit);
+                        slaves.remove(id);
+                    });
                 }
                 Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(10));
@@ -885,14 +895,20 @@ fn run_proxy_multi(args: Args) -> StdResult<(), RtlTcpError> {
 
     let should_exit = Arc::new(AtomicBool::new(false));
     let (sender, _receiver) = sync_channel(1);
+    let masters = OpenClients::default();
+    let slaves = OpenClients::default();
 
     ctrlc::set_handler({
         let s = sender.clone();
         let e = should_exit.clone();
+        let masters = masters.clone();
+        let slaves = slaves.clone();
         move || {
             info!("received signal");
             let _ = s.try_send(());
             e.store(true, Ordering::SeqCst);
+            masters.shutdown_all();
+            slaves.shutdown_all();
         }
     })
     .map_err(|e| RtlTcpError::Config(format!("could not set signal handler: {e}")))?;
@@ -971,7 +987,7 @@ fn run_proxy_multi(args: Args) -> StdResult<(), RtlTcpError> {
             args.max_slaves,
             args.tcp_buffers,
             should_exit.clone(),
-            Arc::new(Mutex::new(Vec::new())),
+            slaves.clone(),
         );
     }
 
@@ -998,6 +1014,7 @@ fn run_proxy_multi(args: Args) -> StdResult<(), RtlTcpError> {
         info!("master connected from {addr}");
         master_stream.set_read_timeout(Some(read_timeout))?;
         master_stream.set_write_timeout(Some(Duration::from_secs(args.write_timeout)))?;
+        let master_id = masters.add(&master_stream)?;
 
         // Send cached magic packet to local master
         let mut bufw = BufWriter::with_capacity(args.tcp_buffers, master_stream.try_clone()?);
@@ -1025,7 +1042,10 @@ fn run_proxy_multi(args: Args) -> StdResult<(), RtlTcpError> {
                     Err(ref e)
                         if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut =>
                     {
-                        continue
+                        if cexit.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        continue;
                     }
                     Err(ref e) if is_disconnect_err(e) => {
                         info!("master disconnected");
@@ -1060,6 +1080,7 @@ fn run_proxy_multi(args: Args) -> StdResult<(), RtlTcpError> {
 
         // Wait for control thread (exits on master disconnect)
         let _ = thread_ctl.join();
+        masters.remove(master_id);
         info!("master disconnected, ready for reconnection");
 
         if should_exit.load(Ordering::SeqCst) {
@@ -1069,6 +1090,8 @@ fn run_proxy_multi(args: Args) -> StdResult<(), RtlTcpError> {
 
     // Full shutdown
     should_exit.store(true, Ordering::SeqCst);
+    masters.shutdown_all();
+    slaves.shutdown_all();
     let _ = sender.try_send(());
     let _ = thread_upstream.join();
     info!("proxy mode shut down");

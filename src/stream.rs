@@ -1,5 +1,8 @@
+use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
+use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -18,6 +21,52 @@ pub fn is_disconnect_err(e: &std::io::Error) -> bool {
             | ErrorKind::ConnectionAborted
             | ErrorKind::NotConnected
     )
+}
+
+/// The connected clients' sockets, so a limit can count the live ones and
+/// shutdown can close them all (which also unblocks threads reading them).
+#[derive(Clone, Default)]
+pub struct OpenClients(Arc<Mutex<ClientTable>>);
+
+#[derive(Default)]
+struct ClientTable {
+    next_id: u64,
+    streams: HashMap<u64, TcpStream>,
+}
+
+impl OpenClients {
+    /// Track a client; call `remove` with the returned id when it leaves.
+    pub fn add(&self, stream: &TcpStream) -> std::io::Result<u64> {
+        let stream = stream.try_clone()?;
+        let mut table = self.lock();
+        let id = table.next_id;
+        table.next_id += 1;
+        table.streams.insert(id, stream);
+        Ok(id)
+    }
+
+    pub fn remove(&self, id: u64) {
+        self.lock().streams.remove(&id);
+    }
+
+    pub fn len(&self) -> usize {
+        self.lock().streams.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Shut down every tracked socket, both directions.
+    pub fn shutdown_all(&self) {
+        for stream in self.lock().streams.values() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ClientTable> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 pub fn new_broadcast(
@@ -139,5 +188,33 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("writer did not stop after the client closed");
         drop(tx);
+    }
+
+    #[test]
+    fn test_open_clients_tracks_and_shuts_down() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut a = TcpStream::connect(addr).unwrap();
+        let (a_srv, _) = listener.accept().unwrap();
+        let b = TcpStream::connect(addr).unwrap();
+        let (b_srv, _) = listener.accept().unwrap();
+
+        let clients = OpenClients::default();
+        assert!(clients.is_empty());
+        let ida = clients.add(&a_srv).unwrap();
+        let idb = clients.add(&b_srv).unwrap();
+        assert_ne!(ida, idb);
+        assert_eq!(clients.len(), 2);
+
+        clients.remove(idb);
+        assert_eq!(clients.len(), 1);
+        drop((b, b_srv));
+
+        // Shutting down the tracked socket ends the peer's stream.
+        clients.shutdown_all();
+        a.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut buf = [0u8; 1];
+        assert_eq!(a.read(&mut buf).unwrap(), 0);
     }
 }
