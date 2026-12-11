@@ -18,6 +18,7 @@
 - **Commands no longer dropped by the rate limiter**: Commands arriving less than the minimum interval apart were silently discarded, so part of a client's connect-time setup burst (frequency, sample rate, gain…) could be lost. They are now delayed instead, and the interval is lowered from 50ms to 10ms. Applies to serve and proxy modes.
 - **0x03 (tuner gain mode) and 0x08 (RTL AGC) are now independent**: Previously each changed both the tuner gain mode and the RTL2832 digital AGC, so turning RTL AGC on overrode a manual gain. Each now changes only its own setting, as upstream.
 - **Flaky replay tests**: the replay tests picked a "free" port, released it, then started replay on it, so parallel tests could connect to each other's replay. This showed up as intermittent "connection reset" failures and occasional indefinite hangs. Replay now binds port 0 itself and reports the address; test clients have read/write timeouts, waits are bounded, and the replay process is killed when a test fails instead of being left running.
+- **No "Broken pipe" warning when a client disconnects** (multi-client and proxy modes): a client that hung up made the sample writer log `writer thread: write error, stopping: Broken pipe` as a warning. Disconnects are now logged at info level; other write errors are still warnings.
 - **Negative tuner gains accepted**: 0x04 range widened from 0..500 to -100..500 tenths of a dB; the E4000's lowest gain is -1.0 dB.
 
 ### Changed

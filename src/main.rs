@@ -26,6 +26,7 @@ mod proxy;
 pub mod stream;
 use crate::control::*;
 use crate::error::RtlTcpError;
+use crate::stream::is_disconnect_err;
 use chacha20::cipher::{KeyIvInit, StreamCipher};
 
 #[derive(Parser, Debug)]
@@ -374,13 +375,7 @@ fn serve_single_client(
                     {
                         continue;
                     }
-                    Err(e)
-                        if e.kind() == ErrorKind::UnexpectedEof
-                            || e.kind() == ErrorKind::ConnectionReset
-                            || e.kind() == ErrorKind::BrokenPipe
-                            || e.kind() == ErrorKind::ConnectionAborted
-                            || e.kind() == ErrorKind::NotConnected =>
-                    {
+                    Err(e) if is_disconnect_err(&e) => {
                         info!("client disconnected: {e}");
                         break;
                     }
@@ -694,13 +689,7 @@ fn spawn_master_control_thread(
                 Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
                     continue;
                 }
-                Err(e)
-                    if e.kind() == ErrorKind::UnexpectedEof
-                        || e.kind() == ErrorKind::ConnectionReset
-                        || e.kind() == ErrorKind::BrokenPipe
-                        || e.kind() == ErrorKind::ConnectionAborted
-                        || e.kind() == ErrorKind::NotConnected =>
-                {
+                Err(e) if is_disconnect_err(&e) => {
                     info!("client disconnected: {e}");
                     break;
                 }
@@ -1028,17 +1017,6 @@ fn run_proxy_multi(args: Args) -> StdResult<(), RtlTcpError> {
     let _ = thread_upstream.join();
     info!("proxy mode shut down");
     Ok(())
-}
-
-fn is_disconnect_err(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        ErrorKind::UnexpectedEof
-            | ErrorKind::ConnectionReset
-            | ErrorKind::BrokenPipe
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::NotConnected
-    )
 }
 
 fn parse_encryption_key(args: &Args) -> Result<Option<[u8; 32]>, RtlTcpError> {

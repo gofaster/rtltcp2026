@@ -1,12 +1,24 @@
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use tokio::sync::broadcast;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 pub const DEFAULT_BROADCAST_CAPACITY: usize = 64;
+
+/// True for errors that just mean the peer closed or dropped the connection.
+pub fn is_disconnect_err(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::UnexpectedEof
+            | ErrorKind::ConnectionReset
+            | ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::NotConnected
+    )
+}
 
 pub fn new_broadcast(
     capacity: usize,
@@ -30,7 +42,11 @@ pub fn write_client_loop(
         match rx.try_recv() {
             Ok(buf) => {
                 if let Err(e) = stream.write_all(&buf) {
-                    warn!("writer thread: write error, stopping: {e}");
+                    if is_disconnect_err(&e) {
+                        info!("writer thread: client disconnected: {e}");
+                    } else {
+                        warn!("writer thread: write error, stopping: {e}");
+                    }
                     break;
                 }
             }
@@ -88,5 +104,35 @@ mod tests {
         assert_eq!(buf, vec![0x42; 32]);
         flag.store(true, Ordering::SeqCst);
         h.join().unwrap();
+    }
+
+    #[test]
+    fn test_is_disconnect_err() {
+        use std::io::Error;
+        for kind in [
+            ErrorKind::UnexpectedEof,
+            ErrorKind::ConnectionReset,
+            ErrorKind::BrokenPipe,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::NotConnected,
+        ] {
+            assert!(is_disconnect_err(&Error::from(kind)), "{kind:?}");
+        }
+        assert!(!is_disconnect_err(&Error::from(ErrorKind::TimedOut)));
+        assert!(!is_disconnect_err(&Error::from(
+            ErrorKind::PermissionDenied
+        )));
+    }
+
+    #[test]
+    fn test_writer_exits_when_client_closes() {
+        let (tx, _rx) = new_broadcast(16);
+        let rx = tx.subscribe();
+        let flag = AtomicBool::new(false);
+        let (r, w) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(r);
+        tx.send(vec![0x42; 32]).unwrap();
+        // Returns (rather than hanging) once the write hits EPIPE.
+        write_client_loop(w, rx, &flag);
     }
 }
