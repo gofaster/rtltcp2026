@@ -15,7 +15,6 @@ use listenfd::ListenFd;
 use tracing::{error, info, warn};
 
 type SharedController = Arc<Mutex<device::Controller>>;
-type EncryptionNonces = Arc<Mutex<Option<([u8; 12], [u8; 12])>>>;
 use tokio::sync::broadcast;
 
 mod control;
@@ -27,7 +26,6 @@ pub mod stream;
 use crate::control::*;
 use crate::error::RtlTcpError;
 use crate::stream::{is_disconnect_err, OpenClients};
-use chacha20::cipher::{KeyIvInit, StreamCipher};
 
 #[derive(Parser, Debug)]
 #[clap(
@@ -208,6 +206,16 @@ fn validate_args(args: &Args) -> StdResult<(), RtlTcpError> {
         validate_device_sample_rate(st.sample_rate).map_err(RtlTcpError::Config)?;
         validate_ppm(st.ppm).map_err(RtlTcpError::Config)?;
     }
+    if (args.key.is_some() || args.key_file.is_some())
+        && args.mode != "proxy"
+        && args.slave_port.is_none()
+    {
+        return Err(RtlTcpError::Config(
+            "--key/--key-file need multi-client serve mode (--slave-port) or proxy mode; \
+             single-client mode has no encryption"
+                .to_string(),
+        ));
+    }
     if let Some(sp) = args.slave_port {
         if sp == args.master_port {
             return Err(RtlTcpError::Config(
@@ -362,7 +370,7 @@ fn accept_until_exit(
 /// or the server is asked to exit. The device stays open for the next client.
 #[allow(clippy::too_many_arguments)]
 fn serve_single_client(
-    stream: TcpStream,
+    mut stream: TcpStream,
     args: &Args,
     ctl: &SharedController,
     reader: &mut device::Reader,
@@ -375,6 +383,8 @@ fn serve_single_client(
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(args.read_timeout)))?;
     stream.set_write_timeout(Some(Duration::from_secs(args.write_timeout)))?;
+    stream.write_all(dongle_info)?;
+    let first = await_first_command(&mut stream, Duration::from_secs(args.read_timeout))?;
     *current_client.lock().unwrap_or_else(|e| e.into_inner()) = Some(stream.try_clone()?);
 
     // Set when the client is gone. The sample callback checks it, because a
@@ -386,52 +396,13 @@ fn serve_single_client(
         let client_gone = client_gone.clone();
         let should_exit = should_exit.clone();
         let unknown_command_count = unknown_command_count.clone();
-        let mut stream = stream.try_clone()?;
+        let stream = stream.try_clone()?;
         move || {
-            let mut buf = [0u8; COMMAND_HEADER_SIZE];
-            let mut rate_limiter = RateLimiter::new(COMMAND_RATE_LIMIT_INTERVAL);
-            loop {
-                match stream.read_exact(&mut buf) {
-                    Ok(()) => {}
-                    Err(e)
-                        if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut =>
-                    {
-                        continue;
-                    }
-                    Err(e) if is_disconnect_err(&e) => {
-                        info!("client disconnected: {e}");
-                        break;
-                    }
-                    Err(e) => {
-                        warn!("read error from client: {e}");
-                        break;
-                    }
-                }
-
-                if should_exit.load(Ordering::SeqCst) {
-                    info!("exit flag set, stopping control thread");
-                    break;
-                }
-
-                let cmd = buf[0];
-                let payload: [u8; 4] = [buf[1], buf[2], buf[3], buf[4]];
-
-                if cmd == CMD_CHAIN_DETECT {
-                    info!("chain detection probe from downstream proxy");
-                    if let Err(e) = stream.write_all(&[CMD_CHAIN_DETECT, 0x00, 0x00, 0x00, 0x00]) {
-                        warn!("failed to send chain detect ack: {e}");
-                    }
-                    continue;
-                }
-
-                // Space device commands out; never drop them.
-                rate_limiter.wait();
-                if handle_command(&ctl, cmd, payload) == CommandResult::Unsupported {
-                    let mut count = unknown_command_count.lock().unwrap();
-                    *count += 1;
-                    warn!("recv unsupported command {buf:?} (total unknown commands: {count})");
-                }
+            let mut apply = device_commands(ctl.clone(), unknown_command_count);
+            if let Some(cmd) = first {
+                apply(cmd);
             }
+            CommandSource::Plain(stream).run(&should_exit, apply);
             // The client is gone: stop streaming to it.
             client_gone.store(true, Ordering::SeqCst);
             with_control(&ctl, |c| c.cancel_async_read());
@@ -443,7 +414,7 @@ fn serve_single_client(
         client_gone: &client_gone,
         should_exit,
     };
-    let result = stream_to_client(&stream, args, ctl, reader, dongle_info, stop);
+    let result = stream_to_client(&stream, args, ctl, reader, stop);
 
     // Unblock the control thread if the stream ended first, then wait for it.
     let _ = stream.shutdown(Shutdown::Both);
@@ -454,18 +425,15 @@ fn serve_single_client(
     result
 }
 
-/// Send the connect header, then samples until the read is cancelled.
+/// Send samples until the read is cancelled.
 fn stream_to_client(
     stream: &TcpStream,
     args: &Args,
     ctl: &SharedController,
     reader: &mut device::Reader,
-    dongle_info: &[u8; 12],
     stop: StopFlags,
 ) -> StdResult<(), RtlTcpError> {
     let mut out = BufWriter::with_capacity(args.tcp_buffers, stream.try_clone()?);
-    out.write_all(dongle_info)?;
-    out.flush()?;
 
     // Drop samples buffered while no client was connected, as upstream does.
     if let Err(e) = reader.reset_buffer() {
@@ -595,7 +563,6 @@ fn run_serve_multi(args: Args) -> StdResult<(), RtlTcpError> {
     let masters = OpenClients::default();
     let slaves = OpenClients::default();
     let encryption_key = parse_encryption_key(&args)?;
-    let encryption_nonces: EncryptionNonces = Arc::new(Mutex::new(None));
 
     // Signal handler: sets the exit flag and closes client sockets, which
     // unblocks the master's command read.
@@ -666,7 +633,7 @@ fn run_serve_multi(args: Args) -> StdResult<(), RtlTcpError> {
 
     // Master reconnection loop (non-blocking accept so Ctrl-C can interrupt)
     master_listener.set_nonblocking(true)?;
-    while let Some((master_stream, addr)) = accept_until_exit(&master_listener, &should_exit) {
+    while let Some((mut master_stream, addr)) = accept_until_exit(&master_listener, &should_exit) {
         let client_ip = addr.ip().to_canonical().to_string();
         if check_whitelist(&client_ip, &args.whitelist).is_err() {
             warn!(target: "rtltcp", "Connection from {client_ip} refused — not in whitelist");
@@ -681,47 +648,40 @@ fn run_serve_multi(args: Args) -> StdResult<(), RtlTcpError> {
 
             let _registration = masters.add(&master_stream)?;
 
-            // Subscribe master to broadcast for IQ data
-            {
-                let mrx = tx.subscribe();
-                let mexit = should_exit.clone();
-                let mstream = master_stream.try_clone()?;
-                let enonces = encryption_nonces.clone();
-                let ekey = encryption_key;
-                thread::spawn(move || {
-                    if let Some(key) = ekey {
-                        loop {
-                            if let Some((my_nonce, _)) = *enonces.lock().unwrap() {
-                                let ew = encryption::EncryptedWriter::new(mstream, key, my_nonce);
-                                return stream::write_client_loop(ew, mrx, &mexit);
-                            }
-                            thread::sleep(Duration::from_millis(10));
-                        }
-                    } else {
-                        stream::write_client_loop(mstream, mrx, &mexit);
-                    }
-                });
-            }
-
-            // Send magic packet
+            // The header goes first, before any samples.
             let mut bufw = BufWriter::with_capacity(args.tcp_buffers, master_stream.try_clone()?);
             bufw.write_all(magic_packet)?;
             bufw.flush()?;
 
-            // Start master control thread
-            let unknown_count = Arc::new(Mutex::new(0u64));
-            let thread_ctl = spawn_master_control_thread(
-                master_stream.try_clone()?,
-                ctl.clone(),
-                unknown_count,
-                should_exit.clone(),
-                read_timeout,
-                encryption_key,
-                encryption_nonces.clone(),
-            );
+            // With a key, the master must complete the encrypted handshake
+            // before it gets samples or can send a command.
+            let (writer, commands, first): (Box<dyn Write + Send>, CommandSource, _) =
+                match encryption_key {
+                    Some(key) => {
+                        let (w, c) = encrypted_master(&mut master_stream, &key, read_timeout)?;
+                        (w, c, None)
+                    }
+                    None => {
+                        let first = await_first_command(&mut master_stream, read_timeout)?;
+                        (
+                            Box::new(master_stream.try_clone()?),
+                            CommandSource::Plain(master_stream.try_clone()?),
+                            first,
+                        )
+                    }
+                };
+            let mrx = tx.subscribe();
+            let mexit = should_exit.clone();
+            thread::spawn(move || stream::write_client_loop(writer, mrx, &mexit));
 
-            // Wait for control thread (exits on master disconnect)
-            let _ = thread_ctl.join();
+            // Apply the master's commands until it leaves; then close the
+            // connection, which also stops its sample writer.
+            let mut apply = device_commands(ctl.clone(), Arc::new(Mutex::new(0u64)));
+            if let Some(cmd) = first {
+                apply(cmd);
+            }
+            commands.run(&should_exit, apply);
+            let _ = master_stream.shutdown(Shutdown::Both);
             Ok(())
         })();
         if let Err(e) = served {
@@ -748,91 +708,188 @@ fn run_serve_multi(args: Args) -> StdResult<(), RtlTcpError> {
     read_result
 }
 
-/// Spawn the master command-reading control thread
-#[allow(clippy::too_many_arguments)]
-fn spawn_master_control_thread(
-    stream: TcpStream,
-    ctl: Arc<Mutex<device::Controller>>,
+/// Apply a master's commands to the device, spaced out so none is dropped.
+fn device_commands(
+    ctl: SharedController,
     unknown_command_count: Arc<Mutex<u64>>,
-    should_exit: Arc<AtomicBool>,
-    read_timeout: Duration,
-    encryption_key: Option<[u8; 32]>,
-    encryption_nonces: EncryptionNonces,
-) -> thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        let mut stream = stream;
-        stream.set_read_timeout(Some(read_timeout)).ok();
-        let mut read_cipher: Option<chacha20::ChaCha20> = None;
-        let mut _write_cipher: Option<chacha20::ChaCha20> = None;
-        let mut buf = [0u8; COMMAND_HEADER_SIZE];
-        let mut rate_limiter = RateLimiter::new(COMMAND_RATE_LIMIT_INTERVAL);
-        loop {
-            match stream.read_exact(&mut buf) {
-                Ok(()) => {
-                    if let Some(ref mut cipher) = read_cipher {
-                        cipher.apply_keystream(&mut buf);
-                    }
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
-                    if should_exit.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    continue;
-                }
-                Err(e) if is_disconnect_err(&e) => {
-                    info!("client disconnected: {e}");
-                    break;
-                }
-                Err(e) => {
-                    warn!("read error from client: {e}");
-                    break;
-                }
-            }
+) -> impl FnMut([u8; COMMAND_HEADER_SIZE]) -> bool {
+    let mut rate_limiter = RateLimiter::new(COMMAND_RATE_LIMIT_INTERVAL);
+    move |buf| {
+        rate_limiter.wait();
+        let payload = [buf[1], buf[2], buf[3], buf[4]];
+        if handle_command(&ctl, buf[0], payload) == CommandResult::Unsupported {
+            let mut count = unknown_command_count.lock().unwrap();
+            *count += 1;
+            warn!("recv unsupported command {buf:?} (total unknown commands: {count})");
+        }
+        true
+    }
+}
 
+/// After a failed read from a master: keep waiting (a read timeout while the
+/// server is running) or stop, logging why.
+fn keep_waiting(e: &std::io::Error, should_exit: &AtomicBool) -> bool {
+    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+        return !should_exit.load(Ordering::SeqCst);
+    }
+    if is_disconnect_err(e) {
+        info!("client disconnected: {e}");
+    } else {
+        warn!("read error from client: {e}");
+    }
+    false
+}
+
+/// Where a master's 5-byte commands come from: the socket as is, or the
+/// authenticated frames of an encrypted link.
+enum CommandSource {
+    Plain(TcpStream),
+    Encrypted(encryption::FrameReader<TcpStream>),
+}
+
+impl CommandSource {
+    /// Pass each command to `apply` until the master leaves, a read fails,
+    /// the server is stopping, or `apply` returns false. A chain probe on a
+    /// plain link is answered (this side does not encrypt); one inside an
+    /// encrypted frame is ignored.
+    fn run(
+        mut self,
+        should_exit: &AtomicBool,
+        mut apply: impl FnMut([u8; COMMAND_HEADER_SIZE]) -> bool,
+    ) {
+        loop {
+            let commands = match self.next_commands() {
+                Ok(commands) => commands,
+                Err(e) if e.kind() == ErrorKind::InvalidData => {
+                    warn!("encrypted command rejected, closing: {e}");
+                    return;
+                }
+                Err(e) if keep_waiting(&e, should_exit) => continue,
+                Err(_) => return,
+            };
             if should_exit.load(Ordering::SeqCst) {
                 info!("exit flag set, stopping control thread");
-                break;
+                return;
             }
-
-            let cmd = buf[0];
-            let payload: [u8; 4] = [buf[1], buf[2], buf[3], buf[4]];
-
-            if cmd == CMD_CHAIN_DETECT {
-                info!("chain detection probe from downstream proxy");
-                if let Err(e) = stream.write_all(&[CMD_CHAIN_DETECT, 0x00, 0x00, 0x00, 0x00]) {
-                    warn!("failed to send chain detect ack: {e}");
+            for cmd in commands {
+                if cmd[0] == CMD_CHAIN_DETECT {
+                    self.answer_chain_probe();
+                } else if !apply(cmd) {
+                    return;
                 }
-                if let Some(key) = encryption_key {
-                    info!("performing encrypted handshake");
-                    match encryption::server_nonce_exchange(&mut stream, key) {
-                        Ok((my_nonce, peer_nonce)) => {
-                            *encryption_nonces.lock().unwrap() = Some((my_nonce, peer_nonce));
-                            read_cipher = Some(chacha20::ChaCha20::new(
-                                chacha20::Key::from_slice(&key),
-                                chacha20::Nonce::from_slice(&peer_nonce),
-                            ));
-                            _write_cipher = Some(chacha20::ChaCha20::new(
-                                chacha20::Key::from_slice(&key),
-                                chacha20::Nonce::from_slice(&my_nonce),
-                            ));
-                            info!("encrypted chain established");
-                        }
-                        Err(e) => warn!("encrypted handshake failed: {e}"),
-                    }
-                }
-                continue;
-            }
-
-            // Space device commands out; never drop them.
-            rate_limiter.wait();
-            if handle_command(&ctl, cmd, payload) == CommandResult::Unsupported {
-                let mut count = unknown_command_count.lock().unwrap();
-                *count += 1;
-                warn!("recv unsupported command {buf:?} (total unknown commands: {count})");
             }
         }
-        info!("control thread exiting");
-    })
+    }
+
+    fn next_commands(&mut self) -> std::io::Result<Vec<[u8; COMMAND_HEADER_SIZE]>> {
+        match self {
+            CommandSource::Plain(stream) => {
+                let mut buf = [0u8; COMMAND_HEADER_SIZE];
+                stream.read_exact(&mut buf)?;
+                Ok(vec![buf])
+            }
+            CommandSource::Encrypted(reader) => {
+                let plain = reader.read_frame()?;
+                if plain.len() % COMMAND_HEADER_SIZE != 0 {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!("frame of {} bytes is not whole commands", plain.len()),
+                    ));
+                }
+                Ok(plain
+                    .chunks_exact(COMMAND_HEADER_SIZE)
+                    .map(|c| c.try_into().expect("exact chunk"))
+                    .collect())
+            }
+        }
+    }
+
+    fn answer_chain_probe(&mut self) {
+        if let CommandSource::Plain(stream) = self {
+            answer_plain_chain_probe(stream);
+        }
+    }
+}
+
+/// Tell a downstream proxy that this server is an rtltcp2026 chain without
+/// encryption.
+fn answer_plain_chain_probe(stream: &mut TcpStream) {
+    info!("chain detection probe from downstream proxy");
+    if let Err(e) = stream.write_all(&encryption::chain_ack(false)) {
+        warn!("failed to send chain detect ack: {e}");
+    }
+}
+
+/// How long a new plain master may take to send its first command before
+/// samples start.
+const FIRST_COMMAND_GRACE: Duration = Duration::from_millis(500);
+
+/// Before samples start, give a new plain master a moment to send its first
+/// command. A proxy sends its chain probe straight after the header, and the
+/// ack must reach it before any sample, or the proxy would read samples as
+/// the ack and the ack would end up in the sample stream. Answers a probe;
+/// returns any other first command for the caller to apply.
+fn await_first_command(
+    stream: &mut TcpStream,
+    read_timeout: Duration,
+) -> std::io::Result<Option<[u8; COMMAND_HEADER_SIZE]>> {
+    stream.set_read_timeout(Some(FIRST_COMMAND_GRACE))?;
+    let waiting = stream.peek(&mut [0u8; 1]);
+    stream.set_read_timeout(Some(read_timeout))?;
+    match waiting {
+        Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+        Ok(_) => {}
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            return Ok(None)
+        }
+        Err(e) => return Err(e),
+    }
+    let mut cmd = [0u8; COMMAND_HEADER_SIZE];
+    stream.read_exact(&mut cmd)?;
+    if cmd[0] == CMD_CHAIN_DETECT {
+        answer_plain_chain_probe(stream);
+        return Ok(None);
+    }
+    Ok(Some(cmd))
+}
+
+/// With `--key`, a new master must be an encrypted proxy: its first command
+/// has to be the chain probe, followed by the handshake. Returns the
+/// session's sample writer and command source.
+fn encrypted_master(
+    stream: &mut TcpStream,
+    key: &encryption::Key,
+    read_timeout: Duration,
+) -> StdResult<(Box<dyn Write + Send>, CommandSource), RtlTcpError> {
+    // A master that stays silent must not hold the only master slot.
+    stream.set_read_timeout(Some(encryption::HANDSHAKE_TIMEOUT))?;
+    let mut probe = [0u8; COMMAND_HEADER_SIZE];
+    stream.read_exact(&mut probe).map_err(|e| match e.kind() {
+        ErrorKind::WouldBlock | ErrorKind::TimedOut => RtlTcpError::Network(format!(
+            "no encrypted handshake within {}s; closing (--key is set, so the master port \
+             only accepts an encrypted rtltcp2026 proxy)",
+            encryption::HANDSHAKE_TIMEOUT.as_secs()
+        )),
+        _ => e.into(),
+    })?;
+    if probe[0] != CMD_CHAIN_DETECT {
+        return Err(RtlTcpError::Network(format!(
+            "sent command {probe:?} without the encrypted handshake; closing (--key is set, \
+             so the master port only accepts an encrypted rtltcp2026 proxy)"
+        )));
+    }
+    info!("chain detection probe from downstream proxy");
+    stream.write_all(&encryption::chain_ack(true))?;
+    info!("performing encrypted handshake");
+    let session = encryption::upstream_handshake(stream, key).map_err(|e| {
+        RtlTcpError::Network(format!(
+            "encrypted handshake failed; the master needs the same --key as this server ({e})"
+        ))
+    })?;
+    stream.set_read_timeout(Some(read_timeout))?;
+    let (writer, reader) = session.split(stream.try_clone()?, stream.try_clone()?);
+    info!("encrypted chain established");
+    Ok((Box::new(writer), CommandSource::Encrypted(reader)))
 }
 
 /// Spawn the slave acceptor thread with non-blocking accept loop
@@ -967,41 +1024,62 @@ fn run_proxy_multi(args: Args) -> StdResult<(), RtlTcpError> {
     )?;
     let is_chain = upstream_conn.is_chain;
     let magic_packet = upstream_conn.magic_packet;
-    let upstream_write_cipher = Arc::new(Mutex::new(upstream_conn.write_cipher));
-    info!("connected to upstream, chain mode: {is_chain}");
+    let upstream_socket = upstream_conn.stream;
+    info!(
+        "connected to upstream, chain mode: {is_chain}, encrypted: {}",
+        upstream_conn.session.is_some()
+    );
 
-    let mut upstream_reader_stream = upstream_conn.stream.try_clone()?;
-    let upstream_ctl_stream = Arc::new(Mutex::new(upstream_conn.stream));
+    // Samples from the upstream, and commands to it: decrypted and
+    // encrypted through the session when the link is encrypted.
+    let (mut upstream_reader, mut upstream_writer): (UpstreamReader, Box<dyn Write + Send>) =
+        match upstream_conn.session {
+            Some(session) => {
+                let (w, r) =
+                    session.split(upstream_socket.try_clone()?, upstream_socket.try_clone()?);
+                (UpstreamReader::Encrypted(r), Box::new(w))
+            }
+            None => (
+                UpstreamReader::Plain(upstream_socket.try_clone()?, vec![0u8; 512 * 1024]),
+                Box::new(upstream_socket.try_clone()?),
+            ),
+        };
 
     let (tx, _rx) = stream::new_broadcast(stream::DEFAULT_BROADCAST_CAPACITY);
 
-    // Start upstream reader thread → broadcast
-    let utx = tx.clone();
-    let uexit = should_exit.clone();
-    let usender = sender.clone();
-    let thread_upstream = thread::spawn(move || {
-        let mut buf = vec![0u8; 512 * 1024];
-        loop {
-            if uexit.load(Ordering::SeqCst) {
-                break;
-            }
-            match upstream_reader_stream.read(&mut buf) {
-                Ok(0) => {
-                    info!("upstream closed");
-                    break;
-                }
-                Ok(n) => {
-                    let _ = utx.send(buf[..n].to_vec());
-                }
-                Err(ref e)
-                    if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut =>
-                {
-                    continue
-                }
-                Err(e) => {
-                    warn!("upstream read error: {e}");
-                    let _ = usender.try_send(());
-                    break;
+    // Upstream reader thread → broadcast. Losing the upstream, or data that
+    // fails authentication, stops the proxy with an error.
+    let thread_upstream = thread::spawn({
+        let utx = tx.clone();
+        let uexit = should_exit.clone();
+        let masters = masters.clone();
+        let slaves = slaves.clone();
+        move || -> StdResult<(), RtlTcpError> {
+            loop {
+                match upstream_reader.next_chunk() {
+                    Ok(chunk) => {
+                        let _ = utx.send(chunk);
+                    }
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                        if uexit.load(Ordering::SeqCst) {
+                            return Ok(());
+                        }
+                    }
+                    Err(e) => {
+                        if uexit.load(Ordering::SeqCst) {
+                            return Ok(()); // shutting down: we closed the socket
+                        }
+                        let err = if e.kind() == ErrorKind::InvalidData {
+                            RtlTcpError::Network(format!("upstream data rejected: {e}"))
+                        } else {
+                            RtlTcpError::Network(format!("upstream connection lost: {e}"))
+                        };
+                        error!("{err}; shutting down");
+                        uexit.store(true, Ordering::SeqCst);
+                        masters.shutdown_all();
+                        slaves.shutdown_all();
+                        return Err(err);
+                    }
                 }
             }
         }
@@ -1043,6 +1121,8 @@ fn run_proxy_multi(args: Args) -> StdResult<(), RtlTcpError> {
             bufw.write_all(&magic_packet)?;
             bufw.flush()?;
 
+            let first = await_first_command(&mut master_stream, read_timeout)?;
+
             // Subscribe master to broadcast for IQ data
             {
                 let mrx = tx.subscribe();
@@ -1051,58 +1131,28 @@ fn run_proxy_multi(args: Args) -> StdResult<(), RtlTcpError> {
                 thread::spawn(move || stream::write_client_loop(mstream, mrx, &mexit));
             }
 
-            // Master control thread: forward commands upstream
-            let cexit = should_exit.clone();
-            let ustream = upstream_ctl_stream.clone();
-            let write_cipher = upstream_write_cipher.clone();
-            let thread_ctl = thread::spawn(move || {
-                let mut buf = [0u8; control::COMMAND_HEADER_SIZE];
-                let mut rl = control::RateLimiter::new(control::COMMAND_RATE_LIMIT_INTERVAL);
-                loop {
-                    match master_stream.read_exact(&mut buf) {
-                        Ok(()) => {}
-                        Err(ref e)
-                            if e.kind() == ErrorKind::WouldBlock
-                                || e.kind() == ErrorKind::TimedOut =>
-                        {
-                            if cexit.load(Ordering::SeqCst) {
-                                break;
-                            }
-                            continue;
-                        }
-                        Err(ref e) if is_disconnect_err(e) => {
-                            info!("master disconnected");
-                            break;
-                        }
-                        Err(e) => {
-                            warn!("master read error: {e}");
-                            break;
-                        }
-                    }
-                    if cexit.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    rl.wait();
-                    let mut guard = write_cipher.lock().unwrap_or_else(|e| {
-                        warn!("cipher lock poisoned, recovering");
-                        e.into_inner()
-                    });
-                    if let Some(ref mut cipher) = *guard {
-                        cipher.apply_keystream(&mut buf);
-                    }
-                    if let Ok(mut guard) = ustream.lock() {
-                        if let Err(e) = guard.write_all(&buf) {
-                            warn!("failed to forward command: {e}");
-                            break;
-                        }
-                    } else {
-                        break;
+            // Forward the master's commands upstream until it leaves, then
+            // close the connection. A chain probe from a downstream proxy is
+            // answered here, not forwarded.
+            let mut rate_limiter = RateLimiter::new(COMMAND_RATE_LIMIT_INTERVAL);
+            let mut forward = |buf: [u8; COMMAND_HEADER_SIZE]| {
+                rate_limiter.wait();
+                match upstream_writer.write_all(&buf) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        warn!("failed to forward command: {e}");
+                        false
                     }
                 }
-            });
-
-            // Wait for control thread (exits on master disconnect)
-            let _ = thread_ctl.join();
+            };
+            let keep_going = match first {
+                Some(cmd) => forward(cmd),
+                None => true,
+            };
+            if keep_going {
+                CommandSource::Plain(master_stream.try_clone()?).run(&should_exit, forward);
+            }
+            let _ = master_stream.shutdown(Shutdown::Both);
             Ok(())
         })();
         if let Err(e) = served {
@@ -1120,9 +1170,32 @@ fn run_proxy_multi(args: Args) -> StdResult<(), RtlTcpError> {
     masters.shutdown_all();
     slaves.shutdown_all();
     let _ = sender.try_send(());
-    let _ = thread_upstream.join();
+    let _ = upstream_socket.shutdown(Shutdown::Both);
+    let upstream_result = thread_upstream
+        .join()
+        .unwrap_or_else(|_| Err(RtlTcpError::Network("upstream reader panicked".into())));
     info!("proxy mode shut down");
-    Ok(())
+    upstream_result
+}
+
+/// Where the proxy's samples come from: the upstream socket as is, or the
+/// decrypted frames of an encrypted link.
+enum UpstreamReader {
+    Plain(TcpStream, Vec<u8>),
+    Encrypted(encryption::FrameReader<TcpStream>),
+}
+
+impl UpstreamReader {
+    /// The next chunk of samples. The end of the stream is an error.
+    fn next_chunk(&mut self) -> std::io::Result<Vec<u8>> {
+        match self {
+            UpstreamReader::Plain(stream, buf) => match stream.read(buf)? {
+                0 => Err(ErrorKind::UnexpectedEof.into()),
+                n => Ok(buf[..n].to_vec()),
+            },
+            UpstreamReader::Encrypted(reader) => reader.read_frame(),
+        }
+    }
 }
 
 fn parse_encryption_key(args: &Args) -> Result<Option<[u8; 32]>, RtlTcpError> {
@@ -1230,6 +1303,28 @@ mod tests {
         let mut full = vec!["rtltcp2026"];
         full.extend_from_slice(argv);
         Args::try_parse_from(full).unwrap()
+    }
+
+    #[test]
+    fn key_needs_multi_client_serve_or_proxy_mode() {
+        let key = "0000000000000000000000000000000000000000000000000000000000000000";
+        let err = validate_args(&parse(&["--key", key]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("single-client mode has no encryption"),
+            "{err}"
+        );
+        assert!(validate_args(&parse(&["--key", key, "--slave-port", "1235"])).is_ok());
+        assert!(validate_args(&parse(&[
+            "--mode",
+            "proxy",
+            "--upstream",
+            "127.0.0.1:1234",
+            "--key",
+            key
+        ]))
+        .is_ok());
     }
 
     #[test]

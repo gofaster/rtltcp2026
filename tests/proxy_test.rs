@@ -1,126 +1,150 @@
-use chacha20::cipher::{KeyIvInit, StreamCipher};
+//! `proxy::connect_upstream` against fake upstreams: chain detection and
+//! every combination of keys at the two ends.
+
+use rtltcp2026::encryption::{self, Key, KEY_LEN};
+use rtltcp2026::error::RtlTcpError;
 use std::io::{Read, Write};
-use std::net::TcpListener;
-use std::sync::mpsc;
+use std::net::{TcpListener, TcpStream};
 use std::thread;
 use std::time::Duration;
 
-/// Fake upstream that responds to 0xF0 with ack
-fn start_upstream_chain() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let p = l.local_addr().unwrap().port();
-    thread::spawn(move || {
-        let (mut s, _) = l.accept().unwrap();
-        s.write_all(b"RTL0\x00\x00\x00\x05\x00\x00\x00\x1d")
-            .unwrap();
-        let mut buf = [0u8; 5];
-        s.read_exact(&mut buf).unwrap();
-        assert_eq!(buf[0], 0xF0);
-        s.write_all(&[0xF0, 0x00, 0x00, 0x00, 0x00]).unwrap();
-    });
-    p
+const HEADER: &[u8; 12] = b"RTL0\x00\x00\x00\x05\x00\x00\x00\x1d";
+
+/// How the fake upstream answers the chain probe.
+#[derive(Clone, Copy)]
+enum Upstream {
+    /// A plain rtl_tcp server: never answers the probe.
+    NoAck,
+    /// An rtltcp2026 server without a key.
+    Plain,
+    /// An rtltcp2026 server with this key.
+    Encrypted(Key),
 }
 
-#[test]
-fn test_chain_detect_handshake() {
-    let p = start_upstream_chain();
-    thread::sleep(Duration::from_millis(50));
-    let result =
-        rtltcp2026::proxy::connect_upstream("127.0.0.1", p, None, Duration::from_millis(500));
-    assert!(
-        result.is_ok(),
-        "connect_upstream should succeed with ack upstream"
-    );
-    let conn = result.unwrap();
-    assert!(conn.is_chain, "should detect chain mode");
-    assert!(conn.write_cipher.is_none(), "no key provided");
+/// Start a fake upstream; `serve` runs on its socket after the probe is
+/// answered (and, when encrypted, the handshake has succeeded).
+fn start_upstream<F>(kind: Upstream, serve: F) -> (u16, thread::JoinHandle<()>)
+where
+    F: FnOnce(TcpStream, Option<encryption::Session>) + Send + 'static,
+{
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let h = thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(HEADER).unwrap();
+        let mut probe = [0u8; 5];
+        s.read_exact(&mut probe).unwrap();
+        assert_eq!(probe[0], 0xF0);
+        let session = match kind {
+            Upstream::NoAck => {
+                thread::sleep(Duration::from_millis(400));
+                None
+            }
+            Upstream::Plain => {
+                s.write_all(&encryption::chain_ack(false)).unwrap();
+                None
+            }
+            Upstream::Encrypted(key) => {
+                s.write_all(&encryption::chain_ack(true)).unwrap();
+                match encryption::upstream_handshake(&mut s, &key) {
+                    Ok(session) => Some(session),
+                    Err(_) => return, // closes the connection
+                }
+            }
+        };
+        serve(s, session);
+    });
+    (port, h)
 }
 
-#[test]
-fn test_chain_detect_timeout_gives_plain() {
-    // Standard rtltcp: sends magic but doesn't respond to 0xF0
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let p = l.local_addr().unwrap().port();
-    thread::spawn(move || {
-        let (mut s, _) = l.accept().unwrap();
-        s.write_all(b"RTL0\x00\x00\x00\x05\x00\x00\x00\x1d")
-            .unwrap();
-        let mut buf = [0u8; 5];
-        s.read_exact(&mut buf).unwrap();
-        assert_eq!(buf[0], 0xF0);
-        thread::sleep(Duration::from_millis(600));
-    });
-
-    thread::sleep(Duration::from_millis(50));
-    let result =
-        rtltcp2026::proxy::connect_upstream("127.0.0.1", p, None, Duration::from_millis(200));
-    assert!(result.is_ok(), "should fall back gracefully on timeout");
-    let conn = result.unwrap();
-    assert!(!conn.is_chain, "no chain without ack");
+fn connect(
+    port: u16,
+    key: Option<Key>,
+) -> Result<rtltcp2026::proxy::UpstreamConnection, RtlTcpError> {
+    rtltcp2026::proxy::connect_upstream("127.0.0.1", port, key, Duration::from_millis(200))
 }
 
-#[test]
-fn test_encrypted_proxy_command_roundtrip() {
-    let key = [0x42u8; 32];
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let p = l.local_addr().unwrap().port();
-    let (handshake_done_tx, handshake_done_rx) = mpsc::channel();
-
-    let server_key = key;
-    thread::spawn(move || {
-        let (mut s, _) = l.accept().unwrap();
-        s.write_all(b"RTL0\x00\x00\x00\x05\x00\x00\x00\x1d")
-            .unwrap();
-        let mut buf = [0u8; 5];
-        s.read_exact(&mut buf).unwrap();
-        assert_eq!(buf[0], 0xF0);
-        s.write_all(&[0xF0, 0x00, 0x00, 0x00, 0x00]).unwrap();
-        let my_nonce = rtltcp2026::encryption::generate_nonce();
-        s.write_all(&my_nonce).unwrap();
-        let mut peer_nonce = [0u8; 12];
-        s.read_exact(&mut peer_nonce).unwrap();
-        let mut read_cipher = chacha20::ChaCha20::new(
-            chacha20::Key::from_slice(&server_key),
-            chacha20::Nonce::from_slice(&peer_nonce),
-        );
-        handshake_done_tx.send(()).ok();
-
-        let expected_cmds: [[u8; 5]; 3] = [
-            [0x01, 0x11, 0x22, 0x33, 0x44],
-            [0x02, 0xAA, 0xBB, 0xCC, 0xDD],
-            [0x03, 0x00, 0xFF, 0x00, 0xFF],
-        ];
-        for expected in &expected_cmds {
-            let mut cmd_buf = [0u8; 5];
-            s.read_exact(&mut cmd_buf).unwrap();
-            read_cipher.apply_keystream(&mut cmd_buf);
-            assert_eq!(
-                &cmd_buf, expected,
-                "server should decrypt forwarded command"
-            );
-        }
-    });
-
-    let mut conn =
-        rtltcp2026::proxy::connect_upstream("127.0.0.1", p, Some(key), Duration::from_millis(500))
-            .unwrap();
-    assert!(conn.is_chain, "should detect chain mode");
-    handshake_done_rx
-        .recv_timeout(Duration::from_secs(2))
-        .unwrap();
-
-    let mut write_cipher = conn
-        .write_cipher
-        .expect("write_cipher should be set when key provided");
-
-    let cmds: [[u8; 5]; 3] = [
-        [0x01, 0x11, 0x22, 0x33, 0x44],
-        [0x02, 0xAA, 0xBB, 0xCC, 0xDD],
-        [0x03, 0x00, 0xFF, 0x00, 0xFF],
-    ];
-    for cmd in &cmds {
-        let mut encrypted = *cmd;
-        write_cipher.apply_keystream(&mut encrypted);
-        conn.stream.write_all(&encrypted).unwrap();
+fn config_error(r: Result<rtltcp2026::proxy::UpstreamConnection, RtlTcpError>) -> String {
+    match r {
+        Err(RtlTcpError::Config(msg)) => msg,
+        Err(e) => panic!("expected a configuration error, got {e}"),
+        Ok(_) => panic!("expected a configuration error, got a connection"),
     }
+}
+
+#[test]
+fn plain_chain_is_detected() {
+    let (port, h) = start_upstream(Upstream::Plain, |_, _| {});
+    let conn = connect(port, None).unwrap();
+    assert!(conn.is_chain);
+    assert!(conn.session.is_none());
+    assert_eq!(&conn.magic_packet, HEADER);
+    h.join().unwrap();
+}
+
+#[test]
+fn upstream_without_chain_support_is_plain() {
+    let (port, h) = start_upstream(Upstream::NoAck, |_, _| {});
+    let conn = connect(port, None).unwrap();
+    assert!(!conn.is_chain);
+    assert!(conn.session.is_none());
+    h.join().unwrap();
+}
+
+#[test]
+fn encrypted_samples_and_commands_roundtrip() {
+    let key = [0x42u8; KEY_LEN];
+    let (port, h) = start_upstream(Upstream::Encrypted(key), |s, session| {
+        let (mut w, mut r) = session.unwrap().split(s.try_clone().unwrap(), s);
+        w.write_all(&[0x11; 1000]).unwrap();
+        // The commands the proxy forwards arrive decrypted and intact.
+        assert_eq!(r.read_frame().unwrap(), [0x01, 0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(r.read_frame().unwrap(), [0x0e, 0, 0, 0, 0]);
+    });
+
+    let conn = connect(port, Some(key)).unwrap();
+    assert!(conn.is_chain);
+    let session = conn.session.expect("encrypted session");
+    let (mut w, mut r) = session.split(conn.stream.try_clone().unwrap(), conn.stream);
+    assert_eq!(r.read_frame().unwrap(), vec![0x11; 1000]);
+    w.write_all(&[0x01, 0x11, 0x22, 0x33, 0x44]).unwrap();
+    w.write_all(&[0x0e, 0, 0, 0, 0]).unwrap();
+    h.join().unwrap();
+}
+
+#[test]
+fn different_keys_are_refused() {
+    let (port, h) = start_upstream(Upstream::Encrypted([1u8; KEY_LEN]), |_, _| {
+        panic!("upstream must not accept a proxy with another key")
+    });
+    let msg = config_error(connect(port, Some([2u8; KEY_LEN])));
+    assert!(msg.contains("key"), "{msg}");
+    h.join().unwrap();
+}
+
+#[test]
+fn key_on_proxy_only_is_refused() {
+    let (port, h) = start_upstream(Upstream::Plain, |_, _| {});
+    let msg = config_error(connect(port, Some([1u8; KEY_LEN])));
+    assert!(msg.contains("upstream has no key"), "{msg}");
+    h.join().unwrap();
+}
+
+#[test]
+fn key_on_upstream_only_is_refused() {
+    let (port, h) = start_upstream(Upstream::Encrypted([1u8; KEY_LEN]), |_, _| {
+        panic!("no handshake should have happened")
+    });
+    let msg = config_error(connect(port, None));
+    assert!(msg.contains("requires encryption"), "{msg}");
+    h.join().unwrap();
+}
+
+#[test]
+fn key_with_a_non_chain_upstream_is_refused() {
+    let (port, h) = start_upstream(Upstream::NoAck, |_, _| {});
+    let msg = config_error(connect(port, Some([1u8; KEY_LEN])));
+    assert!(msg.contains("did not answer the chain probe"), "{msg}");
+    h.join().unwrap();
 }
