@@ -12,7 +12,7 @@ use std::time::Duration;
 use clap::Parser;
 #[cfg(feature = "systemd")]
 use listenfd::ListenFd;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 type SharedController = Arc<Mutex<device::Controller>>;
 type EncryptionNonces = Arc<Mutex<Option<([u8; 12], [u8; 12])>>>;
@@ -592,8 +592,9 @@ fn run_serve_multi(args: Args) -> StdResult<(), RtlTcpError> {
         let slaves = slaves.clone();
         move || {
             info!("received signal, shutting down");
-            let _ = s.try_send(());
+            // Set before cancelling, so the read thread sees a requested stop.
             exit.store(true, Ordering::SeqCst);
+            let _ = s.try_send(());
             masters.shutdown_all();
             slaves.shutdown_all();
         }
@@ -626,12 +627,27 @@ fn run_serve_multi(args: Args) -> StdResult<(), RtlTcpError> {
     // USB read callback → broadcast (on its own thread so master accept can loop)
     let btx = tx.clone();
     let s = sender.clone();
-    let read_thread = thread::spawn(move || {
-        let _ = reader.read_async(args.buffers, 0, move |bytes| {
-            if btx.send(bytes.to_vec()).is_err() {
-                let _ = s.try_send(());
+    let read_thread = thread::spawn({
+        let should_exit = should_exit.clone();
+        let masters = masters.clone();
+        let slaves = slaves.clone();
+        move || {
+            let result = reader.read_async(args.buffers, 0, move |bytes| {
+                if btx.send(bytes.to_vec()).is_err() {
+                    let _ = s.try_send(());
+                }
+            });
+            // Reads are only cancelled on shutdown; ending otherwise means
+            // the device failed. Stop the server so a supervisor can restart it.
+            let outcome = read_outcome(result, should_exit.load(Ordering::SeqCst));
+            if let Err(ref e) = outcome {
+                error!("{e}; shutting down");
+                should_exit.store(true, Ordering::SeqCst);
+                masters.shutdown_all();
+                slaves.shutdown_all();
             }
-        });
+            outcome
+        }
     });
 
     // Master reconnection loop (non-blocking accept so Ctrl-C can interrupt)
@@ -711,13 +727,15 @@ fn run_serve_multi(args: Args) -> StdResult<(), RtlTcpError> {
     // Full shutdown
     let _ = sender.try_send(());
     let _ = thread_cancel.join();
-    let _ = read_thread.join();
+    let read_result = read_thread
+        .join()
+        .unwrap_or_else(|_| Err(RtlTcpError::Device("sample read thread panicked".into())));
 
     masters.shutdown_all();
     slaves.shutdown_all();
 
     info!("multi-client serve shut down");
-    Ok(())
+    read_result
 }
 
 /// Spawn the master command-reading control thread
@@ -878,10 +896,11 @@ fn spawn_cancel_thread(
     std::thread::spawn(move || {
         let _ = receiver.recv();
         info!("stopping read from device");
+        // Set before cancelling, so the read thread sees a requested stop.
+        should_exit.store(true, Ordering::SeqCst);
         if let Ok(mut guard) = ctl.lock() {
             guard.cancel_async_read();
         }
-        should_exit.store(true, Ordering::SeqCst);
     })
 }
 
