@@ -298,7 +298,7 @@ fn run_serve_single(args: Args) -> StdResult<(), RtlTcpError> {
         }
         info!("connection from {addr}");
 
-        if let Err(e) = serve_single_client(
+        match serve_single_client(
             stream,
             &args,
             &ctl,
@@ -308,7 +308,11 @@ fn run_serve_single(args: Args) -> StdResult<(), RtlTcpError> {
             &current_client,
             &unknown_command_count,
         ) {
-            warn!("client {addr}: {e}");
+            // The device failed (e.g. unplugged): exit, so a supervisor can
+            // restart us, rather than serve later clients a dead stream.
+            Err(e @ RtlTcpError::Device(_)) => return Err(e),
+            Err(e) => warn!("client {addr}: {e}"),
+            Ok(()) => {}
         }
         info!("client {addr} done");
     }
@@ -359,8 +363,13 @@ fn serve_single_client(
     stream.set_write_timeout(Some(Duration::from_secs(args.write_timeout)))?;
     *current_client.lock().unwrap_or_else(|e| e.into_inner()) = Some(stream.try_clone()?);
 
+    // Set when the client is gone. The sample callback checks it, because a
+    // cancel sent before read_async is running is ignored by librtlsdr.
+    let client_gone = Arc::new(AtomicBool::new(false));
+
     let thread_ctl = std::thread::spawn({
         let ctl = ctl.clone();
+        let client_gone = client_gone.clone();
         let should_exit = should_exit.clone();
         let unknown_command_count = unknown_command_count.clone();
         let mut stream = stream.try_clone()?;
@@ -410,12 +419,17 @@ fn serve_single_client(
                 }
             }
             // The client is gone: stop streaming to it.
+            client_gone.store(true, Ordering::SeqCst);
             with_control(&ctl, |c| c.cancel_async_read());
             info!("control thread exiting");
         }
     });
 
-    let result = stream_to_client(&stream, args, ctl, reader, dongle_info);
+    let stop = StopFlags {
+        client_gone: &client_gone,
+        should_exit,
+    };
+    let result = stream_to_client(&stream, args, ctl, reader, dongle_info, stop);
 
     // Unblock the control thread if the stream ended first, then wait for it.
     let _ = stream.shutdown(Shutdown::Both);
@@ -433,6 +447,7 @@ fn stream_to_client(
     ctl: &SharedController,
     reader: &mut device::Reader,
     dongle_info: &[u8; 12],
+    stop: StopFlags,
 ) -> StdResult<(), RtlTcpError> {
     let mut out = BufWriter::with_capacity(args.tcp_buffers, stream.try_clone()?);
     out.write_all(dongle_info)?;
@@ -443,11 +458,22 @@ fn stream_to_client(
         warn!("{e}");
     }
 
+    if stop.requested() {
+        return Ok(());
+    }
+
     let mut sent: u64 = 0;
-    let mut failed = false;
+    let mut cancelled = false;
     let read_result = reader.read_async(args.buffers, 0, |bytes| {
-        if failed {
+        if cancelled {
             return; // cancel requested; librtlsdr may deliver a few more buffers
+        }
+        if stop.requested() {
+            // Cancelling from inside the callback can't be lost: read_async
+            // is running, which an earlier cancel may have missed.
+            cancelled = true;
+            with_control(ctl, |c| c.cancel_async_read());
+            return;
         }
         if let Err(e) = out.write_all(bytes).and_then(|()| out.flush()) {
             if is_disconnect_err(&e) {
@@ -455,14 +481,44 @@ fn stream_to_client(
             } else {
                 warn!("stream write failed after {sent} bytes: {e}");
             }
-            failed = true;
+            cancelled = true;
             with_control(ctl, |c| c.cancel_async_read());
             return;
         }
         sent += bytes.len() as u64;
     });
     info!("sent {sent} bytes to client");
-    read_result.map_err(|e| RtlTcpError::Device(e.to_string()))
+    read_outcome(read_result, cancelled || stop.requested())
+}
+
+/// Why a single-client stream should stop: the client left, or the server is
+/// shutting down.
+#[derive(Clone, Copy)]
+struct StopFlags<'a> {
+    client_gone: &'a AtomicBool,
+    should_exit: &'a AtomicBool,
+}
+
+impl StopFlags<'_> {
+    fn requested(&self) -> bool {
+        self.client_gone.load(Ordering::SeqCst) || self.should_exit.load(Ordering::SeqCst)
+    }
+}
+
+/// librtlsdr's read_async only returns once cancelled or when the device
+/// fails, so ending with an error, or without a cancel, means the device is
+/// gone.
+fn read_outcome(
+    read_result: device::Result<()>,
+    cancel_requested: bool,
+) -> StdResult<(), RtlTcpError> {
+    match read_result {
+        Err(e) => Err(RtlTcpError::Device(format!("sample stream failed: {e}"))),
+        Ok(()) if !cancel_requested => Err(RtlTcpError::Device(
+            "sample stream ended unexpectedly (device unplugged?)".to_string(),
+        )),
+        Ok(()) => Ok(()),
+    }
 }
 
 /// Open the RTL-SDR named by `--device`, apply the startup settings
@@ -1046,6 +1102,46 @@ fn parse_encryption_key(args: &Args) -> Result<Option<[u8; 32]>, RtlTcpError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_outcome_cancelled_is_ok() {
+        assert!(read_outcome(Ok(()), true).is_ok());
+    }
+
+    #[test]
+    fn read_outcome_without_cancel_is_device_error() {
+        // read_async returned on its own: the device went away.
+        let r = read_outcome(Ok(()), false);
+        assert!(matches!(r, Err(RtlTcpError::Device(_))), "{r:?}");
+    }
+
+    #[test]
+    fn read_outcome_error_is_device_error_even_if_cancelled() {
+        let err = || device::DeviceError {
+            op: "rtlsdr_read_async",
+            code: -1,
+        };
+        for cancelled in [false, true] {
+            let r = read_outcome(Err(err()), cancelled);
+            assert!(matches!(r, Err(RtlTcpError::Device(_))), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn stop_flags_either_flag_requests_stop() {
+        let gone = AtomicBool::new(false);
+        let exit = AtomicBool::new(false);
+        let stop = StopFlags {
+            client_gone: &gone,
+            should_exit: &exit,
+        };
+        assert!(!stop.requested());
+        gone.store(true, Ordering::SeqCst);
+        assert!(stop.requested());
+        gone.store(false, Ordering::SeqCst);
+        exit.store(true, Ordering::SeqCst);
+        assert!(stop.requested());
+    }
 
     fn device_arg(argv: &[&str]) -> String {
         Args::try_parse_from(argv).unwrap().device

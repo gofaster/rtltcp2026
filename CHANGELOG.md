@@ -11,7 +11,7 @@
 - **Select the device by serial number**: `-d/--device` accepts a serial number (exact, unique prefix, or unique suffix) as well as an index, matched in the same order as upstream `rtl_tcp -d`. Found devices and the selected one are logged at startup. The flag was renamed from `--device-index`, which remains as an alias.
 
 ### Fixed
-- **Single-client mode keeps listening after a disconnect**: previously the server exited when its client disconnected. It now waits for the next client, as upstream `rtl_tcp` does. The device stays open between clients, and buffered samples are discarded before each new client's stream.
+- **Single-client mode keeps listening after a disconnect**: previously the server exited when its client disconnected. It now waits for the next client, as upstream `rtl_tcp` does. The device stays open between clients, and buffered samples are discarded before each new client's stream. If the device fails (for example, is unplugged), the server exits with a device error, so a supervisor such as systemd can restart it, rather than serving later clients a dead stream.
 - **Wrong `--device` reported at startup in single-client mode**: the device was only opened when the first client connected, so a bad `--device` went unnoticed until then. It is now opened before the port is bound.
 - **A rejected (non-whitelisted) connection no longer stops the single-client server**; it is dropped and the server keeps listening. Transient accept errors are logged instead of stopping the server.
 - **Fatal errors printed readably on stderr** (`rtltcp2026: Device error: …`) instead of as a debug dump.
